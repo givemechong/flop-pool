@@ -1,0 +1,1860 @@
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { ProxyAgent, setGlobalDispatcher } from "undici";
+import { ApiPromise, WsProvider } from "@polkadot/api";
+import { Keyring } from "@polkadot/keyring";
+import { cryptoWaitReady, mnemonicGenerate } from "@polkadot/util-crypto";
+import { u8aToHex } from "@polkadot/util";
+import {
+  claimTestnetAgentFunds,
+  runDirectSession,
+  FLOP_NETWORK_PROFILES,
+  FLOP_SS58_FORMAT,
+} from "@flop-labs/sdk";
+
+const TESTNET = FLOP_NETWORK_PROFILES.testnet;
+const SCRIPT_VERSION = "v2.2";
+const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
+const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
+const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
+const PROXIES_FILE = path.resolve(process.cwd(), "proxies.txt");
+const WALLETS_FILE = path.resolve(process.cwd(), "wallets.txt");
+const CUSTOM_MINERS_FILE = path.resolve(process.cwd(), "custom_miners.txt");
+const REMOTE_CUSTOM_MINERS_URLS = [
+  "https://raw.githubusercontent.com/givemechong/flop-pool/main/custom_miners.txt",
+  "https://cdn.jsdelivr.net/gh/givemechong/flop-pool@main/custom_miners.txt",
+];
+const STATE_FILE = path.resolve(process.cwd(), ".flop-pool-state.json");
+const STATS_FILE = path.resolve(process.cwd(), "stats.txt");
+const FAUCET_LOG_FILE = path.resolve(process.cwd(), "faucet.log");
+const INFERENCE_LOG_FILE = path.resolve(process.cwd(), "inference.log");
+const REFUND_LOG_FILE = path.resolve(process.cwd(), "refund.log");
+const ONE_FLOP = 10n ** 18n;
+const MAX_MINER_CONCURRENCY = 3;
+const MAX_TOTAL_INFERENCES = 6;
+const MIN_INFER_FLOP = 0.85;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const now = () => new Date().toLocaleTimeString();
+const nowDateTime = () => {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+};
+
+function appendEventLog(filePath, line) {
+  try {
+    fs.appendFileSync(filePath, `[${nowDateTime()}] ${line}\n`, "utf8");
+  } catch {}
+}
+
+function loadPoolState() {
+  if (!fs.existsSync(STATE_FILE)) return {};
+  try { return JSON.parse(fs.readFileSync(STATE_FILE, "utf8")); } catch { return {}; }
+}
+
+function savePoolState(state) {
+  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), "utf8");
+}
+
+function parseFlopToRaw(val) {
+  const [i, f = ""] = String(val).trim().split(".");
+  return BigInt(i) * ONE_FLOP + BigInt(f.padEnd(18, "0").slice(0, 18));
+}
+
+function formatRawFlop(raw) {
+  const whole = raw / ONE_FLOP;
+  const frac = (raw % ONE_FLOP).toString().padStart(18, "0").replace(/0+$/, "");
+  return frac ? `${whole}.${frac}` : `${whole}`;
+}
+
+function parseProxyLine(raw) {
+  const line = raw.trim();
+  if (!line || line.startsWith("#")) return null;
+  if (/^https?:\/\//i.test(line)) return line;
+  const parts = line.split(":");
+  if (parts.length === 4) {
+    const [host, port, user, pass] = parts;
+    return `http://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
+  }
+  if (parts.length === 2) {
+    return `http://${parts[0]}:${parts[1]}`;
+  }
+  return null;
+}
+
+const C = {
+  reset: "\x1b[0m",
+  dim: "\x1b[90m",
+  red: "\x1b[31m",
+  green: "\x1b[1;32m",
+  yellow: "\x1b[1;33m",
+  cyan: "\x1b[1;36m",
+  bold: "\x1b[1m",
+};
+
+function isNoiseLine(l) {
+  return /API\/INIT:|RPC-CORE:|API-WS:/.test(l);
+}
+
+function formatErr(e, depth = 0) {
+  if (!e) return "";
+  const msg = e?.message || String(e);
+  if (depth >= 3) return msg;
+  const parts = [];
+  if (Array.isArray(e?.errors) && e.errors.length > 0) {
+    e.errors.forEach((sub, idx) => {
+      const s = formatErr(sub, depth + 1);
+      if (s) parts.push(`[${idx + 1}] ${s}`);
+    });
+  }
+  if (e?.cause) {
+    const c = formatErr(e.cause, depth + 1);
+    if (c && !msg.includes(c)) parts.push(c);
+  }
+  if (parts.length === 0) return msg;
+  const detail = parts.join(" ; ");
+  return depth === 0 ? `${msg} | 原因: ${detail}` : `${msg} (${detail})`;
+}
+
+function colorizeLine(prefix, l) {
+  if (/推理结算成功!|完成!|超时退款成功!|已导出对账单|扫描完成:/.test(l)) return `${C.green}${prefix} ${l}${C.reset}`;
+  if (/领水成功!|代理连接成功!|启动方案B|推理网络已切换为/.test(l)) return `${C.cyan}${prefix} ${l}${C.reset}`;
+  if (/选中矿工|换下一个号试探/.test(l)) return `${C.yellow}${prefix} ${l}${C.reset}`;
+  if (/触发 429|推理失败|异常|代理检测失败|进程退出|24h上限|休息 /.test(l)) return `${C.red}${prefix} ${l}${C.reset}`;
+  if (/水龙头繁忙|队列允许|暂不出手|暂无可用|池空待命|错峰避让/.test(l)) return `${C.dim}${prefix} ${l}${C.reset}`;
+  return `${prefix} ${l}`;
+}
+
+function strWidth(s) {
+  const plain = String(s).replace(/\x1b\[[0-9;]*m/g, "");
+  let w = 0;
+  for (const ch of plain) {
+    w += ch.codePointAt(0) > 0x7f ? 2 : 1;
+  }
+  return w;
+}
+
+function padCell(s, width) {
+  const str = String(s);
+  const diff = width - strWidth(str);
+  return diff > 0 ? str + " ".repeat(diff) : str;
+}
+
+function truncateAnsi(str, maxCols) {
+  if (maxCols <= 0) return "";
+  let out = "";
+  let width = 0;
+  let i = 0;
+  let hasAnsi = false;
+  while (i < str.length) {
+    if (str[i] === "\x1b" && str[i + 1] === "[") {
+      const mEnd = str.indexOf("m", i + 2);
+      if (mEnd !== -1) {
+        out += str.slice(i, mEnd + 1);
+        hasAnsi = true;
+        i = mEnd + 1;
+        continue;
+      }
+    }
+    const cp = str.codePointAt(i);
+    const ch = String.fromCodePoint(cp);
+    const chW = cp > 0x7f ? 2 : 1;
+    if (width + chW > maxCols) break;
+    out += ch;
+    width += chW;
+    i += ch.length;
+  }
+  return hasAnsi ? out + C.reset : out;
+}
+
+function fitCell(s, width) {
+  return padCell(truncateAnsi(String(s), width), width);
+}
+
+async function lookupAccountWithStatus(address) {
+  try {
+    const res = await fetch(`${PICKER_BASE}/api/lookup?address=${address}`, { signal: AbortSignal.timeout(15_000) });
+    if (res.ok) return { status: res.status, data: await res.json() };
+    return { status: res.status, data: null };
+  } catch {
+    return { status: 0, data: null };
+  }
+}
+
+async function lookupAccount(address) {
+  return (await lookupAccountWithStatus(address)).data;
+}
+
+async function connectRpcWithTimeout(connectTimeoutMs = 25_000, rpcUrl = TESTNET.rpc, rpcCallTimeoutMs = 120_000) {
+  const provider = new WsProvider(rpcUrl, false, {}, rpcCallTimeoutMs);
+  try { provider.on("error", () => {}); } catch {}
+  let timer;
+  try {
+    const connectPromise = (async () => {
+      await provider.connect();
+      return await ApiPromise.create({ provider, noInitWarn: true });
+    })();
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`RPC连接超时(${Math.round(connectTimeoutMs / 1000)}s)`)), connectTimeoutMs);
+    });
+    return await Promise.race([connectPromise, timeoutPromise]);
+  } catch (err) {
+    try { await provider.disconnect(); } catch {}
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function connectInferRpc(preferredRpc, connectTimeoutMs = 35_000) {
+  try {
+    return await connectRpcWithTimeout(connectTimeoutMs, TESTNET.rpc, 120_000);
+  } catch (e) {
+    if (preferredRpc && preferredRpc !== TESTNET.rpc) {
+      return await connectRpcWithTimeout(connectTimeoutMs, preferredRpc, 120_000);
+    }
+    throw e;
+  }
+}
+
+async function getOnChainFreeFlop(address) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const info = await lookupAccount(address);
+    if (info?.flop?.free !== undefined) {
+      return {
+        free: Number(info.flop.free),
+        reserved: Number(info.flop.reserved ?? 0),
+        vouchers: Number(info?.vouchers?.agent ?? 0),
+      };
+    }
+    if (attempt === 0) await sleep(2_000);
+  }
+  const api = await connectRpcWithTimeout(20_000);
+  let qTimer;
+  try {
+    const queryPromise = (async () => {
+      const hash = await api.rpc.chain.getFinalizedHead();
+      const at = await api.at(hash);
+      return await at.query.system.account(address);
+    })();
+    const timeoutPromise = new Promise((_, reject) => {
+      qTimer = setTimeout(() => reject(new Error("RPC查余额超时(20s)")), 20_000);
+    });
+    const acct = await Promise.race([queryPromise, timeoutPromise]);
+    return {
+      free: Number(formatRawFlop(BigInt(acct.data.free.toString()))),
+      reserved: Number(formatRawFlop(BigInt(acct.data.reserved.toString()))),
+      vouchers: null,
+    };
+  } finally {
+    clearTimeout(qTimer);
+    await api.disconnect().catch(() => {});
+  }
+}
+
+// ==================== 主控模式：动态钱包池 + IP 调度 + 统一推理 ====================
+async function runMaster() {
+  for (const fn of ["log", "warn", "error"]) {
+    const orig = console[fn].bind(console);
+    console[fn] = (...args) => {
+      const text = args.map((a) => (typeof a === "string" ? a : "")).join(" ");
+      if (isNoiseLine(text)) return;
+      orig(...args);
+    };
+  }
+
+  if (!fs.existsSync(PROXIES_FILE)) {
+    console.error(`找不到 ${PROXIES_FILE}！请先在 proxies.txt 里填入代理 IP（每行一条）。`);
+    process.exit(1);
+  }
+
+  const proxies = fs.readFileSync(PROXIES_FILE, "utf8")
+    .split(/\r?\n/)
+    .map(parseProxyLine)
+    .filter(Boolean);
+
+  if (proxies.length === 0) {
+    console.error("proxies.txt 里没有识别到有效代理（支持 ip:port:user:pass 或 http://user:pass@ip:port）。");
+    process.exit(1);
+  }
+
+  await cryptoWaitReady();
+  const keyring = new Keyring({ type: "sr25519", ss58Format: FLOP_SS58_FORMAT });
+
+  let mnemonics = [];
+  if (fs.existsSync(WALLETS_FILE)) {
+    mnemonics = fs.readFileSync(WALLETS_FILE, "utf8")
+      .split(/\r?\n/)
+      .map((l) => l.trim().replace(/^["']|["']$/g, ""))
+      .filter((l) => l && !l.startsWith("#"));
+  }
+
+  if (mnemonics.length < proxies.length) {
+    const addCount = proxies.length - mnemonics.length;
+    console.log(`wallets.txt 现有 ${mnemonics.length} 组助记词，少于 IP 数(${proxies.length})，自动补齐 ${addCount} 组新钱包...`);
+    for (let i = 0; i < addCount; i++) {
+      mnemonics.push(mnemonicGenerate(12));
+    }
+    fs.writeFileSync(WALLETS_FILE, mnemonics.join("\n") + "\n", "utf8");
+  }
+
+  const poolState = loadPoolState();
+  const walletMap = new Map(); // walletIdx -> walletObj
+  const addrToIdx = new Map();
+  const walletPool = []; // walletIdx[] waiting to claim
+  const inferenceQueue = []; // { walletIdx, readyAt }
+
+  let wNum = 0;
+  for (const m of mnemonics) {
+    const pair = keyring.addFromUri(m);
+    if (addrToIdx.has(pair.address)) continue;
+    wNum++;
+    addrToIdx.set(pair.address, wNum);
+    const saved = poolState[pair.address] || {};
+    const wObj = {
+      idx: wNum,
+      mnemonic: m,
+      address: pair.address,
+      pair,
+      status: "queued", // queued | claiming | funded | inferring | cooling | channel_locked
+      readyAt: 0,
+      assignedWid: null,
+      voucher: Number(saved.voucher || 0),
+      free: Number(saved.free || 0),
+      reserved: Number(saved.reserved || 0),
+    };
+    const nowTs = Date.now();
+    if (Number(saved.nextRunAt || 0) > nowTs) {
+      wObj.status = "cooling";
+      wObj.readyAt = Number(saved.nextRunAt);
+    } else if (Number(saved.lastClaimAt || 0) + 24 * 3600 * 1000 > nowTs) {
+      wObj.status = "funded";
+      inferenceQueue.push({ walletIdx: wNum, readyAt: nowTs });
+    } else {
+      wObj.status = "queued";
+      walletPool.push(wNum);
+    }
+    walletMap.set(wNum, wObj);
+  }
+
+  walletPool.sort((a, b) => {
+    const va = Number(walletMap.get(a)?.voucher || 0) === 0 ? 0 : 1;
+    const vb = Number(walletMap.get(b)?.voucher || 0) === 0 ? 0 : 1;
+    return va !== vb ? va - vb : a - b;
+  });
+
+  const popNextWalletFromPool = () => {
+    const newIdx = walletPool.findIndex((id) => Number(walletMap.get(id)?.voucher || 0) === 0);
+    if (newIdx > 0) return walletPool.splice(newIdx, 1)[0];
+    return walletPool.shift();
+  };
+
+  const syncWalletMetrics = (w, info, persist = true) => {
+    if (!w || !info) return;
+    if (info.free !== null && info.free !== undefined && !Number.isNaN(Number(info.free))) {
+      w.free = Number(info.free);
+    }
+    if (info.reserved !== null && info.reserved !== undefined && !Number.isNaN(Number(info.reserved))) {
+      w.reserved = Number(info.reserved);
+    }
+    if (info.vouchers !== null && info.vouchers !== undefined && !Number.isNaN(Number(info.vouchers))) {
+      w.voucher = Number(info.vouchers);
+    }
+    poolState[w.address] = {
+      ...(poolState[w.address] || {}),
+      free: w.free,
+      voucher: w.voucher,
+    };
+    if (persist) savePoolState(poolState);
+  };
+
+  const totalIps = proxies.length;
+  const totalWallets = walletMap.size;
+
+  const selfPath = fileURLToPath(import.meta.url);
+  const workerStates = new Map();
+  for (let i = 1; i <= totalIps; i++) {
+    let hostIp = "-";
+    try { hostIp = new URL(proxies[i - 1]).hostname; } catch {}
+    workerStates.set(i, {
+      wid: i,
+      proxyUrl: proxies[i - 1],
+      exitIp: hostIp,
+      currentWalletLabel: "-",
+      ipStatus: "启动中",
+      claimedToday: 0,
+      consecutiveIpFails: 0,
+      restingUntil: 0,
+      restReason: "",
+      lastInferAt: 0,
+      child: null,
+    });
+  }
+
+  let inferViaProxy = process.env.INFER_VIA_PROXY === "1";
+  const busyInferIps = new Set();
+
+  const startedAt = Date.now();
+  const formatUptime = (ms) => {
+    const totalSec = Math.max(0, Math.floor(ms / 1_000));
+    const d = Math.floor(totalSec / 86_400);
+    const h = Math.floor((totalSec % 86_400) / 3_600);
+    const m = Math.floor((totalSec % 3_600) / 60);
+    const s = totalSec % 60;
+    if (d > 0) return `${d}d${h}h${m}m`;
+    if (h > 0) return `${h}h${m}m`;
+    return `${m}m${s}s`;
+  };
+
+  const goodNewsLogs = [];
+  const allLogs = [];
+  let logMode = 0; // 0: 左右分栏(默认), 1: 纯好消息, 2: 隐藏动态
+  let ipDisplayMode = 0; // 0: 自动, 1: 隐藏出口IP(更紧凑), 2: 强制显示出口IP
+  let leftWOffset = 0;
+  const isRoutineLine = (l) => /水龙头繁忙|队列允许|暂不出手|暂无可用|池空待命|错峰避让/.test(l);
+  const isGoodNewsLine = (l) => /领水成功!|选中矿工|推理结算成功!|推理失败:|完成!|启动方案B|超时退款成功!|已导出对账单|推理网络已切换为|扫描完成:/.test(l);
+  const pushLog = (coloredLine, rawLine = "") => {
+    allLogs.push(coloredLine);
+    if (allLogs.length > 30) allLogs.shift();
+    if (isGoodNewsLine(rawLine)) {
+      goodNewsLogs.push(coloredLine);
+      if (goodNewsLogs.length > 50) goodNewsLogs.shift();
+    }
+  };
+
+  const minerLocks = new Map(); // miner -> Set<walletIdx>
+  let activeInferCount = 0;
+
+  let renderTimer = null;
+  const renderScreen = () => {
+    renderTimer = null;
+    const cols = process.stdout.columns || 115;
+    const rows = process.stdout.rows || 36;
+
+    let claimingCount = 0;
+    let fundedOrInferCount = 0;
+    let lockedCount = 0;
+    let doneCount = 0;
+    let totalVouchers = 0;
+    for (const w of walletMap.values()) {
+      if (w.status === "claiming") claimingCount++;
+      else if (w.status === "funded" || w.status === "inferring") fundedOrInferCount++;
+      else if (w.status === "channel_locked") lockedCount++;
+      else if (w.status === "cooling") doneCount++;
+      totalVouchers += Number(w.voucher || 0);
+    }
+
+    let restingIps = 0;
+    const nowTs = Date.now();
+    for (const s of workerStates.values()) {
+      if (s.restingUntil > nowTs) restingIps++;
+    }
+    const activeIps = totalIps - restingIps;
+
+    const tableLines = [];
+    tableLines.push(`${C.bold}==================== [${now()} | 已运行 ${formatUptime(nowTs - startedAt)}] 方案B · 动态钱包池 ${SCRIPT_VERSION} (${totalIps} IP / ${totalWallets} 钱包) ====================${C.reset}`);
+    tableLines.push(
+      `池内待领: ${C.cyan}${walletPool.length}${C.reset} | ` +
+      `领水中: ${C.yellow}${claimingCount}${C.reset} | ` +
+      `待/推理中: ${C.yellow}${fundedOrInferCount}${C.reset} | ` +
+      `通道锁定: ${lockedCount > 0 ? C.red : C.dim}${lockedCount}${C.reset} | ` +
+      `已完成: ${C.green}${doneCount}/${totalWallets}${C.reset} | ` +
+      `Voucher: ${C.green}${totalVouchers.toFixed(1)}${C.reset} | ` +
+      `活跃IP: ${C.cyan}${activeIps}/${totalIps}${C.reset}` +
+      (restingIps > 0 ? ` ${C.red}(休息${restingIps})${C.reset}` : "") +
+      ` | 推理: ${inferViaProxy ? `${C.cyan}代理${C.reset}` : `${C.dim}直连${C.reset}`}` +
+      `  ${C.dim}(←/→调宽 · D切换 · P推理 · I列宽 · S导出)${C.reset}`
+    );
+
+    const colorStatus = (s) => {
+      let stStr = s.ipStatus || "-";
+      if (s.restingUntil > nowTs) {
+        const mins = Math.max(1, Math.ceil((s.restingUntil - nowTs) / 60_000));
+        stStr = `休息中(${mins}m)`;
+      }
+      if (/成功|领水/.test(stStr)) stStr = `${C.cyan}${stStr}${C.reset}`;
+      else if (/试探|查余额|发起/.test(stStr)) stStr = `${C.yellow}${stStr}${C.reset}`;
+      else if (/休息|异常|失败|上限|429/.test(stStr)) stStr = `${C.red}${stStr}${C.reset}`;
+      else if (/待命|重试|拥堵/.test(stStr)) stStr = `${C.dim}${stStr}${C.reset}`;
+
+      const wStr = s.currentWalletLabel && s.currentWalletLabel !== "-"
+        ? `${C.yellow}${s.currentWalletLabel}${C.reset}`
+        : `${C.dim}-${C.reset}`;
+      const cStr = s.claimedToday > 0 ? `${C.green}${s.claimedToday}${C.reset}` : "0";
+      return { stStr, wStr, cStr };
+    };
+
+    const idW = totalIps >= 100 ? 5 : 4;
+    let wW = Math.max(4, String(totalWallets).length + 1);
+    const ipW = 15;
+    let stW = 13;
+    const cW = 2;
+    const maxCols = totalIps <= 16 ? 1 : Math.min(6, Math.ceil(totalIps / 12));
+    const colWWithIp = idW + 1 + ipW + 1 + wW + 1 + stW + 1 + cW;
+    const colWNoIp = idW + 1 + wW + 1 + stW + 1 + cW;
+
+    let bestWithIp = 1;
+    for (let n = maxCols; n >= 2; n--) {
+      if (n * colWWithIp + (n - 1) * 3 <= cols - 1) {
+        bestWithIp = n;
+        break;
+      }
+    }
+    let bestNoIp = 1;
+    for (let n = maxCols; n >= 2; n--) {
+      if (n * colWNoIp + (n - 1) * 3 <= cols - 1) {
+        bestNoIp = n;
+        break;
+      }
+    }
+
+    let numCols = 1;
+    let showIp = true;
+    if (ipDisplayMode === 1 && bestNoIp >= 2) {
+      numCols = bestNoIp;
+      showIp = false;
+    } else if (ipDisplayMode === 2 && bestWithIp >= 2) {
+      numCols = bestWithIp;
+      showIp = true;
+    } else if (bestWithIp >= 2) {
+      const rowsWithIp = Math.ceil(totalIps / bestWithIp) + 5;
+      if (rows - rowsWithIp < 12 && bestNoIp > bestWithIp) {
+        numCols = bestNoIp;
+        showIp = false;
+      } else {
+        numCols = bestWithIp;
+        showIp = true;
+      }
+    } else if (bestNoIp >= 2) {
+      numCols = bestNoIp;
+      showIp = false;
+    }
+
+    if (numCols === 1) {
+      tableLines.push(
+        `${padCell("IP", 6)} | ${padCell("出口IP", 16)} | ${padCell("当前钱包", 10)} | ${padCell("IP状态", 24)} | 已领`
+      );
+      tableLines.push("-------+------------------+------------+--------------------------+------");
+      for (let i = 1; i <= totalIps; i++) {
+        const s = workerStates.get(i);
+        const idStr = `IP${String(i).padStart(2, "0")}`;
+        const { stStr, wStr, cStr } = colorStatus(s);
+        tableLines.push(
+          `${padCell(idStr, 6)} | ${padCell(s.exitIp || "-", 16)} | ${padCell(wStr, 10)} | ${padCell(stStr, 24)} | ${cStr}`
+        );
+      }
+      tableLines.push(`${C.bold}=========================================================================${C.reset}`);
+    } else {
+      if (numCols === 2 && showIp && cols >= 2 * (colWWithIp + 5) + 4) {
+        stW = 16;
+        wW = Math.max(6, wW);
+      }
+      const colW = showIp
+        ? idW + 1 + ipW + 1 + wW + 1 + stW + 1 + cW
+        : idW + 1 + wW + 1 + stW + 1 + cW;
+      const perCol = Math.ceil(totalIps / numCols);
+
+      const formatCol = (idx) => {
+        if (idx > totalIps) return " ".repeat(colW);
+        const s = workerStates.get(idx);
+        const idStr = `IP${String(idx).padStart(2, "0")}`;
+        const { stStr, wStr, cStr } = colorStatus(s);
+        if (showIp) {
+          return `${fitCell(idStr, idW)} ${fitCell(s.exitIp || "-", ipW)} ${fitCell(wStr, wW)} ${fitCell(stStr, stW)} ${fitCell(cStr, cW)}`;
+        }
+        return `${fitCell(idStr, idW)} ${fitCell(wStr, wW)} ${fitCell(stStr, stW)} ${fitCell(cStr, cW)}`;
+      };
+
+      const hdrCell = showIp
+        ? `${fitCell("IP", idW)} ${fitCell("出口IP", ipW)} ${fitCell("号", wW)} ${fitCell("IP状态", stW)} ${fitCell("领", cW)}`
+        : `${fitCell("IP", idW)} ${fitCell("号", wW)} ${fitCell("IP状态", stW)} ${fitCell("领", cW)}`;
+      const ruleCell = "-".repeat(colW);
+
+      tableLines.push(Array(numCols).fill(hdrCell).join(" | "));
+      tableLines.push(Array(numCols).fill(ruleCell).join("-+-"));
+      for (let r = 0; r < perCol; r++) {
+        const rowCells = [];
+        for (let c = 0; c < numCols; c++) {
+          rowCells.push(formatCol(r + 1 + c * perCol));
+        }
+        tableLines.push(rowCells.join(" | "));
+      }
+      const totalTableW = numCols * colW + (numCols - 1) * 3;
+      tableLines.push(`${C.bold}${"=".repeat(Math.min(cols - 1, totalTableW))}${C.reset}`);
+    }
+
+    const logCapacity = Math.max(2, rows - tableLines.length - 3);
+    const outLines = [...tableLines];
+    if (logMode === 2) {
+      outLines.push(`${C.dim}--- 动态已隐藏 (按 D 键切换: 分栏 / 纯喜报 / 隐藏) ---${C.reset}`);
+    } else if (logMode === 1) {
+      outLines.push(`${C.green}--- 好消息喜报 (按 D 键切换: 隐藏 / 分栏) ---${C.reset}`);
+      for (const l of goodNewsLogs.slice(-logCapacity)) outLines.push(l);
+    } else if (cols >= 110) {
+      const defaultLeft = Math.min(84, Math.floor((cols - 5) * 0.45));
+      const leftW = Math.max(36, Math.min(cols - 40, defaultLeft + leftWOffset));
+      leftWOffset = leftW - defaultLeft;
+      const rightW = Math.max(30, cols - leftW - 6);
+      outLines.push(
+        `${fitCell(`${C.dim}--- 实时动态 (←/→调宽 · D切换) ---${C.reset}`, leftW)}  |  ${C.green}--- 好消息喜报 (领水 / 推理 / 拿分) ---${C.reset}`
+      );
+      const leftSlice = allLogs.slice(-logCapacity);
+      const rightSlice = goodNewsLogs.slice(-logCapacity);
+      const rowCount = Math.max(leftSlice.length, rightSlice.length);
+      for (let k = 0; k < rowCount; k++) {
+        outLines.push(`${fitCell(leftSlice[k] || "", leftW)}  |  ${truncateAnsi(rightSlice[k] || "", rightW)}`);
+      }
+    } else {
+      outLines.push(`${C.green}--- 好消息喜报 (按 D 键切换: 纯喜报 / 隐藏) ---${C.reset}`);
+      for (const l of goodNewsLogs.slice(-logCapacity)) outLines.push(l);
+    }
+
+    const maxLines = Math.max(1, rows - 1);
+    const frame = outLines
+      .slice(0, maxLines)
+      .map((l) => truncateAnsi(l, cols - 1) + "\x1b[K")
+      .join("\n");
+    process.stdout.write("\x1b[H" + frame + "\x1b[J");
+  };
+
+  const scheduleRender = () => {
+    if (!renderTimer) renderTimer = setTimeout(renderScreen, 250);
+  };
+
+  const restoreTerminal = () => {
+    if (process.stdout.isTTY) process.stdout.write("\x1b[?25h");
+    if (process.stdin.isTTY) {
+      try { process.stdin.setRawMode(false); } catch {}
+    }
+  };
+
+  if (process.stdout.isTTY) {
+    process.stdout.write("\x1b[?25l\x1b[2J\x1b[H");
+    process.stdout.on("resize", () => {
+      process.stdout.write("\x1b[2J\x1b[H");
+      renderScreen();
+    });
+    process.on("exit", restoreTerminal);
+    process.on("SIGINT", () => { restoreTerminal(); process.exit(0); });
+    process.on("SIGTERM", () => { restoreTerminal(); process.exit(0); });
+  }
+
+  const exportStatsReport = () => {
+    const wallets = Array.from(walletMap.values()).sort((a, b) => a.idx - b.idx);
+    let queued = 0, claiming = 0, funded = 0, inferring = 0, locked = 0, cooling = 0;
+    let sumFree = 0, sumVoucher = 0;
+    for (const w of wallets) {
+      if (w.status === "queued") queued++;
+      else if (w.status === "claiming") claiming++;
+      else if (w.status === "funded") funded++;
+      else if (w.status === "inferring") inferring++;
+      else if (w.status === "channel_locked") locked++;
+      else if (w.status === "cooling") cooling++;
+      sumFree += Number(w.free || 0);
+      sumVoucher += Number(w.voucher || 0);
+    }
+
+    const lines = [
+      `FLOP 方案B ${SCRIPT_VERSION} · 收益对账单`,
+      `导出时间: ${new Date().toLocaleString()}`,
+      `汇总: 总钱包 ${totalWallets} | 池内待领 ${queued} | 领水中 ${claiming} | 待推理 ${funded} | 推理中 ${inferring} | 通道锁定 ${locked} | 已完成 ${cooling}`,
+      `总可用余额: ${sumFree.toFixed(4)} FLOP | 累计 Agent Voucher: ${sumVoucher.toFixed(1)}`,
+      `================================================================================================================`,
+      `编号   | 钱包地址                                         | 可用FLOP   | Voucher | 状态         | 最近完成时间`,
+      `-------+--------------------------------------------------+------------+---------+--------------+------------------------`,
+    ];
+
+    const statusLabel = {
+      queued: "待领水",
+      claiming: "领水中",
+      funded: "待推理",
+      inferring: "推理中",
+      channel_locked: "通道锁定",
+      cooling: "已完成冷却",
+    };
+
+    for (const w of wallets) {
+      const idCol = `#${w.idx}`.padEnd(6, " ");
+      const addrCol = w.address.padEnd(48, " ");
+      const freeCol = Number(w.free || 0).toFixed(4).padStart(10, " ");
+      const vCol = Number(w.voucher || 0).toFixed(1).padStart(7, " ");
+      const stCol = (statusLabel[w.status] || w.status).padEnd(10, " ");
+      const doneCol = poolState[w.address]?.lastDoneAt || "-";
+      lines.push(`${idCol} | ${addrCol} | ${freeCol} | ${vCol} | ${stCol} | ${doneCol}`);
+    }
+
+    fs.writeFileSync(STATS_FILE, lines.join("\n") + "\n", "utf8");
+    const msg = `[${now()}] 已导出对账单 -> stats.txt (共 ${totalWallets} 个号 | 累计 Voucher: ${sumVoucher.toFixed(1)} | 锁定: ${locked})`;
+    pushLog(colorizeLine("[导出]", msg), msg);
+    renderScreen();
+  };
+
+  if (process.stdin.isTTY) {
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (key) => {
+      if (key === "\u0003") {
+        restoreTerminal();
+        process.exit(0);
+      }
+      if (key === "d" || key === "D") {
+        logMode = (logMode + 1) % 3;
+        renderScreen();
+      } else if (key === "p" || key === "P") {
+        inferViaProxy = !inferViaProxy;
+        const msg = `[${now()}] 推理网络已切换为: ${inferViaProxy ? "代理推理(防女巫，优先休息IP)" : "主控直连推理"}`;
+        pushLog(colorizeLine("[模式]", msg), msg);
+        renderScreen();
+      } else if (key === "i" || key === "I") {
+        ipDisplayMode = (ipDisplayMode + 1) % 3;
+        renderScreen();
+      } else if (key === "s" || key === "S") {
+        exportStatsReport();
+      } else if (key === "\x1b[D" || key === "[") {
+        leftWOffset -= 6;
+        renderScreen();
+      } else if (key === "\x1b[C" || key === "]") {
+        leftWOffset += 6;
+        renderScreen();
+      }
+    });
+  }
+
+  const recycleCoolingWallets = () => {
+    const nowTs = Date.now();
+    let moved = 0;
+    for (const w of walletMap.values()) {
+      if ((w.status === "cooling" || w.status === "channel_locked") && w.readyAt <= nowTs) {
+        w.status = "queued";
+        w.readyAt = 0;
+        walletPool.push(w.idx);
+        moved++;
+      }
+    }
+    if (moved > 0) scheduleRender();
+  };
+
+  const masterLog = (msg, good = false) => {
+    const timedMsg = `[${now()}] ${msg}`;
+    const colored = colorizeLine("[推理池]", timedMsg);
+    pushLog(colored, good ? timedMsg : "");
+    scheduleRender();
+  };
+
+  const pickProxyForInference = () => {
+    const nowTs = Date.now();
+    const candidates = Array.from(workerStates.values()).filter(
+      (s) => s.proxyUrl && !busyInferIps.has(s.wid) && !/已退出/.test(s.ipStatus || "")
+    );
+    const restingHealthy = candidates
+      .filter((s) => s.restingUntil > nowTs && /24h|429|上限/i.test(s.restReason || ""))
+      .sort((a, b) => a.lastInferAt - b.lastInferAt);
+    if (restingHealthy.length > 0) return restingHealthy[0];
+
+    const idleHealthy = candidates
+      .filter((s) => s.restingUntil <= nowTs && /待命/.test(s.ipStatus || "") && s.consecutiveIpFails === 0)
+      .sort((a, b) => a.lastInferAt - b.lastInferAt);
+    if (idleHealthy.length > 0) return idleHealthy[0];
+
+    const activeHealthy = candidates
+      .filter(
+        (s) =>
+          s.restingUntil <= nowTs &&
+          s.consecutiveIpFails === 0 &&
+          !/异常|测速超时|休息|启动中/.test(s.ipStatus || "")
+      )
+      .sort((a, b) => a.lastInferAt - b.lastInferAt);
+    return activeHealthy[0] || null;
+  };
+
+  const runProxiedInferenceInChild = (proxyUrl, payload, timeoutMs = 900_000) =>
+    new Promise((resolve, reject) => {
+      let settled = false;
+      let errText = "";
+      const child = spawn(process.execPath, [selfPath], {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          FLOP_POOL_INFER: "1",
+          PROXY_URL: proxyUrl,
+          INFER_PAYLOAD: JSON.stringify(payload),
+        },
+        stdio: ["ignore", "ignore", "pipe", "ipc"],
+      });
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { child.kill(); } catch {}
+        reject(new Error(`代理推理超时(${Math.round(timeoutMs / 1000)}s)`));
+      }, timeoutMs);
+
+      child.stderr.on("data", (d) => {
+        errText += d.toString("utf8");
+        if (errText.length > 500) errText = errText.slice(-500);
+      });
+
+      child.on("message", (msg) => {
+        if (settled || !msg) return;
+        if (msg.type === "infer_ok") {
+          settled = true;
+          clearTimeout(timer);
+          resolve({ channelId: msg.channelId });
+        } else if (msg.type === "infer_err") {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(msg.message || "代理推理失败"));
+        }
+      });
+
+      child.on("exit", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(`代理推理子进程退出(code=${code})${errText ? ": " + errText.trim().split(/\r?\n/).pop() : ""}`));
+      });
+
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+  const minerBusyUntil = new Map(); // miner -> timestamp
+  const isMinerBusy = (miner) => (minerBusyUntil.get(miner) || 0) > Date.now();
+  let customMinersCache = { at: 0, list: [] };
+  let remoteCustomMinersCache = { at: 0, list: [] };
+  let remoteCustomMinersRefreshing = false;
+  let flopMeshCache = { at: 0, list: [] };
+
+  function parseCustomMinersText(text) {
+    const list = [];
+    for (const raw of String(text || "").split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      const parts = line.split(",").map((s) => s.trim());
+      const [miner, endpoint, model, minFlopRaw, maxConcRaw] = parts;
+      const minFlop = Number(minFlopRaw);
+      if (!miner || miner.length <= 20 || !endpoint || !endpoint.startsWith("http") || !model || !Number.isFinite(minFlop) || minFlop <= 0) {
+        continue;
+      }
+      const maxConcurrency = Math.max(1, Math.min(5, Number(maxConcRaw) || 2));
+      list.push({ miner, endpoint, model, minFlop, maxConcurrency });
+    }
+    return list;
+  }
+
+  async function refreshRemoteCustomMiners() {
+    if (remoteCustomMinersRefreshing) return remoteCustomMinersCache.list;
+    remoteCustomMinersRefreshing = true;
+    try {
+      for (const baseUrl of REMOTE_CUSTOM_MINERS_URLS) {
+        try {
+          const sep = baseUrl.includes("?") ? "&" : "?";
+          const resp = await fetch(`${baseUrl}${sep}t=${Date.now()}`, {
+            signal: AbortSignal.timeout(10_000),
+          });
+          if (!resp.ok) continue;
+          const txt = await resp.text();
+          remoteCustomMinersCache = { at: Date.now(), list: parseCustomMinersText(txt) };
+          return remoteCustomMinersCache.list;
+        } catch {}
+      }
+      remoteCustomMinersCache = { ...remoteCustomMinersCache, at: Date.now() };
+      return remoteCustomMinersCache.list;
+    } finally {
+      remoteCustomMinersRefreshing = false;
+    }
+  }
+
+  function loadCustomMiners() {
+    const t = Date.now();
+    if (t - remoteCustomMinersCache.at >= 5 * 60 * 1000) {
+      refreshRemoteCustomMiners().catch(() => {});
+    }
+    if (t - customMinersCache.at >= 10_000) {
+      let localList = [];
+      try {
+        if (fs.existsSync(CUSTOM_MINERS_FILE)) {
+          localList = parseCustomMinersText(fs.readFileSync(CUSTOM_MINERS_FILE, "utf8"));
+        }
+      } catch {}
+      customMinersCache = { at: t, list: localList };
+    }
+    const merged = [];
+    const seen = new Set();
+    for (const item of [...customMinersCache.list, ...remoteCustomMinersCache.list]) {
+      if (seen.has(item.miner)) continue;
+      seen.add(item.miner);
+      merged.push(item);
+    }
+    return merged;
+  }
+
+  async function fetchFlopMeshMiners() {
+    const t = Date.now();
+    if (t - flopMeshCache.at < 30_000) return flopMeshCache.list;
+    try {
+      const resp = await fetch(FLOPMESH_MINERS_URL, { signal: AbortSignal.timeout(12_000) });
+      if (resp.ok) {
+        const json = await resp.json();
+        const data = Array.isArray(json?.data) ? json.data : [];
+        flopMeshCache = { at: t, list: data };
+        return data;
+      }
+    } catch {}
+    return flopMeshCache.list;
+  }
+
+  async function pickMinerForSpend(spendFlop) {
+    const baseList = spendFlop < 3.5
+      ? ["qwen/qwen3-4b", "qwen/qwen3-1.7b", "qwen/qwen3-8b", "qwen/qwen3-14b"]
+      : ["qwen/qwen3-8b", "qwen/qwen3-4b", "qwen/qwen3-14b", "qwen/qwen3-1.7b"];
+    const prefOrder = ["qwen/qwen3-1.7b", "qwen/qwen3-4b", "qwen/qwen3-8b", "qwen/qwen3-14b"];
+    const queue = [...baseList];
+    const tried = new Set();
+
+    const queryFlop = spendFlop < 3.5 ? 0.9 : spendFlop;
+    while (queue.length > 0) {
+      const m = queue.shift();
+      if (tried.has(m)) continue;
+      tried.add(m);
+      try {
+        const pick = await (await fetch(`${PICKER_BASE}/pick?model=${encodeURIComponent(m)}&flop=${queryFlop}`, {
+          signal: AbortSignal.timeout(15_000),
+        })).json();
+        if (pick?.miner && pick?.endpoint && pick?.command && !(spendFlop < 3.5 && Number(pick.max_flop) > 0.95)) {
+          if (!isMinerBusy(pick.miner) && (minerLocks.get(pick.miner)?.size || 0) < MAX_MINER_CONCURRENCY) {
+            return {
+              pick: { ...pick, via: "force", source: "", maxConcurrency: MAX_MINER_CONCURRENCY },
+              model: pick.model || m,
+            };
+          }
+        }
+        if (Array.isArray(pick?.models_taking_first_sessions_now)) {
+          const rec = pick.models_taking_first_sessions_now
+            .filter((x) => x && !tried.has(x))
+            .sort((a, b) => {
+              const ia = prefOrder.indexOf(a);
+              const ib = prefOrder.indexOf(b);
+              return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+            });
+          if (rec.length > 0) queue.unshift(...rec);
+        }
+      } catch {}
+    }
+
+    const customCandidates = loadCustomMiners()
+      .filter((m) => m.minFlop <= spendFlop && !isMinerBusy(m.miner) && (minerLocks.get(m.miner)?.size || 0) < m.maxConcurrency)
+      .sort((a, b) => (minerLocks.get(a.miner)?.size || 0) - (minerLocks.get(b.miner)?.size || 0));
+    if (customCandidates.length > 0) {
+      const m = customCandidates[0];
+      return {
+        pick: {
+          miner: m.miner,
+          endpoint: m.endpoint,
+          model: m.model,
+          rpc: TESTNET.rpc,
+          via: "auto",
+          source: "自定义矿工",
+          maxConcurrency: m.maxConcurrency,
+        },
+        model: m.model,
+      };
+    }
+
+    const meshList = await fetchFlopMeshMiners();
+    const meshCandidates = meshList
+      .filter((m) =>
+        m?.ready &&
+        !m?.gasPaused &&
+        m?.miner &&
+        m?.endpoint &&
+        m?.model &&
+        Number(m.capacity_free_slots ?? 1) > 0 &&
+        Number(m.minEscrowFlop) > 0 &&
+        Number(m.minEscrowFlop) <= spendFlop &&
+        !isMinerBusy(m.miner) &&
+        (minerLocks.get(m.miner)?.size || 0) < MAX_MINER_CONCURRENCY
+      )
+      .sort((a, b) =>
+        (Number(a.in_progress || 0) - Number(b.in_progress || 0)) ||
+        (Number(a.latencyMs || 9999) - Number(b.latencyMs || 9999))
+      );
+    if (meshCandidates.length > 0) {
+      const m = meshCandidates[0];
+      return {
+        pick: {
+          miner: m.miner,
+          endpoint: m.endpoint,
+          model: m.model,
+          rpc: TESTNET.rpc,
+          indexerUrl: FLOPMESH_INDEXER_URL,
+          via: m.offerOnly ? "offer" : "auto",
+          source: "FLOPMesh",
+          maxConcurrency: MAX_MINER_CONCURRENCY,
+        },
+        model: m.model,
+      };
+    }
+
+    return null;
+  }
+
+  async function runInferenceTask(walletIdx) {
+    const w = walletMap.get(walletIdx);
+    if (!w) return;
+    w.status = "inferring";
+    activeInferCount++;
+    const tag = `[号#${w.idx}]`;
+    let acquiredMiner = null;
+    let acquiredProxyWid = null;
+    let proxyTag = "";
+
+    try {
+      const status = await getOnChainFreeFlop(w.address);
+      syncWalletMetrics(w, status, true);
+
+      if (status.free < MIN_INFER_FLOP) {
+        if (status.reserved >= 0.5 || (status.free > 0.001 && status.vouchers === 0)) {
+          w.status = "channel_locked";
+          w.readyAt = Date.now() + 25 * 60 * 1000;
+        } else {
+          const nextRunAt = Date.now() + (24 * 3600 + 300) * 1000;
+          w.status = "cooling";
+          w.readyAt = nextRunAt;
+          poolState[w.address] = { ...(poolState[w.address] || {}), nextRunAt };
+          savePoolState(poolState);
+        }
+        scheduleRender();
+        return;
+      }
+
+      const spendFlop = status.free >= 3.6
+        ? Math.min(9.9, Math.floor((status.free - 0.15) * 10) / 10)
+        : status.free >= 0.96
+          ? 0.9
+          : Math.max(0.75, Math.floor((status.free - 0.06) * 100) / 100);
+
+      const picked = await pickMinerForSpend(spendFlop);
+      if (!picked) {
+        w.status = "funded";
+        inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 5 * 60 * 1000 });
+        masterLog(`${tag} 暂无可用 ${spendFlop} FLOP 矿工名额，5m 后复查`);
+        return;
+      }
+      const { pick, model } = picked;
+
+      const proxyState = inferViaProxy ? pickProxyForInference() : null;
+      if (inferViaProxy && !proxyState) {
+        w.status = "funded";
+        inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 30_000 });
+        masterLog(`${tag} 暂无可用健康代理IP，30s 后重试推理（不直连）`);
+        return;
+      }
+
+      const maxConc = pick.maxConcurrency || MAX_MINER_CONCURRENCY;
+      const mSet = minerLocks.get(pick.miner) || new Set();
+      if (mSet.size >= maxConc) {
+        w.status = "funded";
+        inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 60_000 });
+        masterLog(`${tag} 矿工 ${pick.miner.slice(0, 10)}... 满${maxConc}并发，错峰避让 60s`);
+        return;
+      }
+      mSet.add(w.idx);
+      minerLocks.set(pick.miner, mSet);
+      acquiredMiner = pick.miner;
+
+      if (proxyState) {
+        busyInferIps.add(proxyState.wid);
+        acquiredProxyWid = proxyState.wid;
+        proxyState.lastInferAt = Date.now();
+        proxyTag = `[借IP${String(proxyState.wid).padStart(2, "0")}]`;
+      }
+
+      const maxTokens = spendFlop >= 3.5 ? 512 : 128;
+      const prompt = spendFlop >= 3.5
+        ? "Provide a detailed, well-structured technical explanation of Proof of Useful Inference on FLOP Network, including how compute channels, escrow, verification, and settlement work step by step."
+        : "Explain how Proof of Useful Inference, compute channels, and settlement work on FLOP Network in a clear paragraph.";
+
+      const srcTag = pick.source ? `[${pick.source}]` : "";
+      masterLog(`${tag}${proxyTag}${srcTag} 选中矿工 ${pick.miner} (${model}, ${spendFlop} FLOP, ${maxTokens}t)，发起推理并结算...`, true);
+      let api = null;
+      try {
+        let res;
+        if (proxyState) {
+          res = await runProxiedInferenceInChild(proxyState.proxyUrl, {
+            mnemonic: w.mnemonic,
+            miner: pick.miner,
+            endpoint: pick.endpoint,
+            model: pick.model || model,
+            spendFlop,
+            maxTokens,
+            prompt,
+            rpc: pick.rpc || "",
+            via: pick.via || "force",
+            ...(pick.indexerUrl ? { indexerUrl: pick.indexerUrl } : {}),
+          });
+        } else {
+          api = await connectInferRpc(pick.rpc, 35_000);
+          res = await runDirectSession({
+            api,
+            signer: w.pair,
+            miner: pick.miner,
+            endpoint: pick.endpoint,
+            model: pick.model || model,
+            prompt,
+            maxFlop: parseFlopToRaw(spendFlop),
+            maxTokens,
+            via: pick.via || "force",
+            ...(pick.indexerUrl ? { indexerUrl: pick.indexerUrl } : {}),
+          });
+        }
+        masterLog(`${tag}${proxyTag}${srcTag} 推理结算成功! channelId=${res.channelId}`, true);
+        await sleep(10_000);
+        const finalInfo = await getOnChainFreeFlop(w.address);
+        syncWalletMetrics(w, finalInfo, false);
+        const nextRunAt = Date.now() + (24 * 3600 + 300) * 1000;
+        w.status = "cooling";
+        w.readyAt = nextRunAt;
+        poolState[w.address] = {
+          ...(poolState[w.address] || {}),
+          nextRunAt,
+          lastDoneAt: new Date().toISOString(),
+          free: w.free,
+          voucher: w.voucher,
+        };
+        savePoolState(poolState);
+        masterLog(`${tag}${proxyTag} 完成! 余额: ${finalInfo.free} FLOP | Agent Voucher: ${finalInfo.vouchers}`, true);
+        appendEventLog(
+          INFERENCE_LOG_FILE,
+          `[号#${w.idx}]${proxyTag || "[直连]"}${srcTag} 地址=${w.address} | 消耗=${spendFlop} FLOP | 矿工=${pick.miner} | channelId=${res.channelId} | 余额=${finalInfo.free} FLOP | Voucher=${finalInfo.vouchers}`
+        );
+      } catch (err) {
+        const errText = formatErr(err);
+        if (/503|"busy"|congested|acknowledgement timed out/i.test(errText)) {
+          minerBusyUntil.set(pick.miner, Date.now() + 5 * 60 * 1000);
+        }
+        masterLog(`${tag}${proxyTag}${srcTag} 推理失败: ${errText}，复查余额...`, true);
+        if (api) await api.disconnect().catch(() => {});
+        await sleep(15_000);
+        const latest = await getOnChainFreeFlop(w.address);
+        syncWalletMetrics(w, latest, true);
+        if (latest.free >= MIN_INFER_FLOP) {
+          w.status = "funded";
+          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 3 * 60 * 1000 });
+        } else if (latest.reserved >= 0.5 || (latest.free > 0.001 && latest.vouchers === 0)) {
+          w.status = "channel_locked";
+          w.readyAt = Date.now() + 25 * 60 * 1000;
+        } else {
+          const nextRunAt = Date.now() + (24 * 3600 + 300) * 1000;
+          w.status = "cooling";
+          w.readyAt = nextRunAt;
+          poolState[w.address] = { ...(poolState[w.address] || {}), nextRunAt, free: w.free, voucher: w.voucher };
+          savePoolState(poolState);
+        }
+      } finally {
+        if (api) await api.disconnect().catch(() => {});
+      }
+    } catch (e) {
+      w.status = "funded";
+      inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 120_000 });
+      masterLog(`${tag}${proxyTag} 推理调度异常: ${e?.message || e}`);
+    } finally {
+      if (acquiredMiner) minerLocks.get(acquiredMiner)?.delete(w.idx);
+      if (acquiredProxyWid) busyInferIps.delete(acquiredProxyWid);
+      activeInferCount--;
+      scheduleRender();
+    }
+  }
+
+  let voucherSyncRunning = false;
+  async function backgroundSyncAllVouchers() {
+    if (voucherSyncRunning) return;
+    voucherSyncRunning = true;
+    const wallets = Array.from(walletMap.values());
+    try {
+      // 第一步：直接从链上 RPC 批量拉取全部钱包实时可用余额与锁定余额（零限流）
+      let api = null;
+      try {
+        api = await connectRpcWithTimeout(25_000);
+        const accts = await api.query.system.account.multi(wallets.map((w) => w.address));
+        for (let i = 0; i < wallets.length; i++) {
+          const w = wallets[i];
+          const acct = accts[i];
+          if (!acct?.data) continue;
+          const free = Number(formatRawFlop(BigInt(acct.data.free.toString())));
+          const reserved = Number(formatRawFlop(BigInt(acct.data.reserved.toString())));
+          syncWalletMetrics(w, { free, reserved }, false);
+          if (w.free >= MIN_INFER_FLOP && w.status !== "inferring" && w.status !== "funded" && w.status !== "claiming") {
+            const pIdx = walletPool.indexOf(w.idx);
+            if (pIdx !== -1) walletPool.splice(pIdx, 1);
+            w.status = "funded";
+            w.readyAt = 0;
+            if (!inferenceQueue.some((x) => x.walletIdx === w.idx)) {
+              inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 5_000 });
+            }
+          }
+        }
+        savePoolState(poolState);
+        scheduleRender();
+      } catch {} finally {
+        if (api) await api.disconnect().catch(() => {});
+      }
+
+      // 第二步：低频串行核对非零钱包的 Agent Voucher，遇 429 自动退避重试
+      let updated = 0;
+      for (const w of wallets) {
+        const shouldCheckVoucher =
+          w.free > 0.0001 ||
+          w.reserved > 0 ||
+          w.voucher > 0 ||
+          w.status === "cooling" ||
+          Boolean(poolState[w.address]?.lastDoneAt);
+        if (!shouldCheckVoucher) continue;
+
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const { status, data } = await lookupAccountWithStatus(w.address);
+          if (status === 429) {
+            await sleep(15_000);
+            continue;
+          }
+          if (data?.vouchers?.agent !== undefined) {
+            syncWalletMetrics(
+              w,
+              {
+                free: data.flop?.free,
+                reserved: data.flop?.reserved,
+                vouchers: Number(data.vouchers.agent ?? 0),
+              },
+              false
+            );
+            updated++;
+            if (updated % 10 === 0) {
+              savePoolState(poolState);
+              scheduleRender();
+            }
+          }
+          break;
+        }
+        await sleep(1_200);
+      }
+      savePoolState(poolState);
+      scheduleRender();
+    } finally {
+      voucherSyncRunning = false;
+    }
+  }
+
+  function signAndSendExtrinsic(api, tx, pair, timeoutMs = 45_000) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let unsub = null;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (unsub) try { unsub(); } catch {}
+        reject(new Error("tx timeout"));
+      }, timeoutMs);
+
+      tx.signAndSend(pair, ({ status, txHash, dispatchError }) => {
+        if (settled) return;
+        if (dispatchError) {
+          settled = true;
+          clearTimeout(timer);
+          if (unsub) try { unsub(); } catch {}
+          let errMsg = dispatchError.toString();
+          if (dispatchError.isModule) {
+            try {
+              const decoded = api.registry.findMetaError(dispatchError.asModule);
+              errMsg = `${decoded.section}.${decoded.name}`;
+            } catch {}
+          }
+          reject(new Error(errMsg));
+          return;
+        }
+        if (status.isInBlock || status.isFinalized) {
+          settled = true;
+          clearTimeout(timer);
+          if (unsub) try { unsub(); } catch {}
+          resolve(txHash.toHex());
+        }
+      })
+        .then((u) => {
+          unsub = u;
+          if (settled && unsub) try { unsub(); } catch {}
+        })
+        .catch((e) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(e);
+        });
+    });
+  }
+
+  let rescueRunning = false;
+  async function rescueLockedChannels() {
+    if (rescueRunning) return;
+    rescueRunning = true;
+    const addressToWallet = new Map();
+    for (const w of walletMap.values()) addressToWallet.set(w.address, w);
+
+    let api = null;
+    try {
+      api = await connectRpcWithTimeout(30_000);
+      const currentBlock = (await api.rpc.chain.getHeader()).number.toNumber();
+      let startKey;
+      const maxPages = 500;
+      let refundedCount = 0;
+
+      for (let page = 0; page < maxPages; page++) {
+        const keys = await api.query.computeChannel.channels.keysPaged({
+          args: [],
+          pageSize: 500,
+          startKey,
+        });
+        if (!keys || keys.length === 0) break;
+
+        const ids = keys.map((k) => k.args[0].toHex());
+        const vals = await api.query.computeChannel.channels.multi(ids);
+
+        for (let idx = 0; idx < ids.length; idx++) {
+          const channelIdHex = ids[idx];
+          const val = vals[idx];
+          if (!val || val.isNone || val.isEmpty) continue;
+          const ch = val.unwrap ? val.unwrap().toJSON() : val.toJSON();
+          const w = addressToWallet.get(ch?.agent);
+          if (!w) continue;
+
+          const stLower = (typeof ch.state === "string" ? ch.state : Object.keys(ch.state || {})[0] || "").toLowerCase();
+          if (/^(closed|settled|refunded|timedout)$/.test(stLower)) continue;
+
+          let method = null;
+          if (/force|pending/.test(stLower)) {
+            method = "expireForceOpen";
+          } else if (stLower === "open") {
+            const openedAt = Number(ch.openedAt || 0);
+            const maxDuration = Number(ch.sla?.maxDuration ?? ch.sla?.max_duration ?? 1200);
+            if (currentBlock > openedAt + maxDuration) {
+              method = "timeout";
+            }
+          }
+          if (!method || !api.tx.computeChannel?.[method]) continue;
+
+          try {
+            await signAndSendExtrinsic(api, api.tx.computeChannel[method](channelIdHex), w.pair);
+            refundedCount++;
+            await sleep(3_000);
+            const after = await getOnChainFreeFlop(w.address);
+            syncWalletMetrics(w, after, true);
+            const okMsg = `[${now()}] [号#${w.idx}] 超时退款成功! (${method}, 余额=${after.free} FLOP)，已送入推理池`;
+            pushLog(colorizeLine("[通道解救]", okMsg), okMsg);
+            appendEventLog(
+              REFUND_LOG_FILE,
+              `[号#${w.idx}] 地址=${w.address} | 方式=${method} | channelId=${channelIdHex} | 退回后余额=${after.free} FLOP`
+            );
+            if (after.free >= MIN_INFER_FLOP && w.status !== "inferring" && w.status !== "funded") {
+              const poolIdx = walletPool.indexOf(w.idx);
+              if (poolIdx !== -1) walletPool.splice(poolIdx, 1);
+              w.status = "funded";
+              w.readyAt = 0;
+              if (!inferenceQueue.some((x) => x.walletIdx === w.idx)) {
+                inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 5_000 });
+              }
+            }
+            scheduleRender();
+          } catch (err) {
+            const errLine = `[号#${w.idx}] ${method} 暂未退回: ${err?.message || err}`;
+            pushLog(colorizeLine("[通道解救]", errLine));
+          }
+        }
+
+        if (keys.length < 500) break;
+        startKey = keys[keys.length - 1].toHex();
+        await sleep(50);
+      }
+
+      if (refundedCount > 0) {
+        const sumMsg = `[${now()}] 扫描完成: 本轮共退回 ${refundedCount} 个超时通道`;
+        pushLog(colorizeLine("[通道解救]", sumMsg), sumMsg);
+        scheduleRender();
+      }
+    } catch (e) {
+      pushLog(colorizeLine("[通道解救]", `[${now()}] 扫描通道异常: ${e?.message || e}`));
+    } finally {
+      if (api) await api.disconnect().catch(() => {});
+      rescueRunning = false;
+    }
+  }
+
+  setInterval(() => {
+    if (activeInferCount >= MAX_TOTAL_INFERENCES || inferenceQueue.length === 0) return;
+    const nowTs = Date.now();
+    for (let i = 0; i < inferenceQueue.length && activeInferCount < MAX_TOTAL_INFERENCES; i++) {
+      if (inferenceQueue[i].readyAt <= nowTs) {
+        const item = inferenceQueue.splice(i, 1)[0];
+        i--;
+        runInferenceTask(item.walletIdx);
+      }
+    }
+  }, 5_000);
+
+  setInterval(recycleCoolingWallets, 60_000);
+  setInterval(renderScreen, 1_000);
+  backgroundSyncAllVouchers().catch(() => {});
+  setInterval(() => backgroundSyncAllVouchers().catch(() => {}), 30 * 60 * 1000);
+  refreshRemoteCustomMiners().catch(() => {});
+  setInterval(() => refreshRemoteCustomMiners().catch(() => {}), 5 * 60 * 1000);
+  setTimeout(() => rescueLockedChannels().catch(() => {}), 45_000);
+  setInterval(() => rescueLockedChannels().catch(() => {}), 10 * 60 * 1000);
+
+  pushLog(`${C.cyan}[${now()}] 启动方案B · 动态钱包池 ${SCRIPT_VERSION} | IP数: ${totalIps} | 钱包池: ${walletPool.length} (总${totalWallets})${C.reset}`, "启动方案B");
+  renderScreen();
+
+  for (let i = 0; i < totalIps; i++) {
+    const wid = i + 1;
+    const child = spawn(process.execPath, [selfPath], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        FLOP_POOL_WORKER: "1",
+        WORKER_ID: String(wid),
+        PROXY_URL: proxies[i],
+      },
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+    });
+
+    const wState = workerStates.get(wid);
+    wState.child = child;
+    const prefix = `[IP${String(wid).padStart(2, "0")}]`;
+
+    child.on("message", (msg) => {
+      if (!msg?.type) return;
+
+      if (msg.type === "take_wallet") {
+        recycleCoolingWallets();
+        if (walletPool.length === 0) {
+          wState.currentWalletLabel = "-";
+          wState.ipStatus = "待命(池空)";
+          child.send({ type: "no_wallet" });
+          scheduleRender();
+          return;
+        }
+        const wIdx = popNextWalletFromPool();
+        const w = walletMap.get(wIdx);
+        w.status = "claiming";
+        w.assignedWid = wid;
+        wState.currentWalletLabel = `#${wIdx}`;
+        wState.ipStatus = "查余额中";
+        wState.restingUntil = 0;
+        wState.restReason = "";
+        child.send({
+          type: "assign_wallet",
+          walletIdx: wIdx,
+          mnemonic: w.mnemonic,
+          address: w.address,
+          nonce: poolState[w.address]?.nonce || null,
+        });
+        scheduleRender();
+        return;
+      }
+
+      if (msg.type === "save_nonce") {
+        poolState[msg.address] = { ...(poolState[msg.address] || {}), nonce: msg.nonce };
+        savePoolState(poolState);
+        return;
+      }
+
+      if (msg.type === "wallet_snapshot") {
+        const w = walletMap.get(msg.walletIdx);
+        if (w) syncWalletMetrics(w, msg, true);
+        scheduleRender();
+        return;
+      }
+
+      if (msg.type === "wallet_funded") {
+        const w = walletMap.get(msg.walletIdx);
+        if (w) {
+          syncWalletMetrics(w, msg, true);
+          w.status = "funded";
+          w.assignedWid = null;
+          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() });
+        }
+        wState.consecutiveIpFails = 0;
+        wState.currentWalletLabel = "-";
+        scheduleRender();
+        return;
+      }
+
+      if (msg.type === "wallet_locked") {
+        const w = walletMap.get(msg.walletIdx);
+        if (w) {
+          syncWalletMetrics(w, msg, true);
+          w.status = "channel_locked";
+          w.readyAt = Date.now() + 25 * 60 * 1000;
+          w.assignedWid = null;
+        }
+        wState.consecutiveIpFails = 0;
+        wState.currentWalletLabel = "-";
+        scheduleRender();
+        return;
+      }
+
+      if (msg.type === "wallet_claimed") {
+        const w = walletMap.get(msg.walletIdx);
+        if (w) {
+          delete poolState[w.address]?.nonce;
+          poolState[w.address] = { ...(poolState[w.address] || {}), lastClaimAt: Date.now() };
+          savePoolState(poolState);
+          w.status = "funded";
+          w.assignedWid = null;
+          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 20_000 });
+        }
+        wState.claimedToday++;
+        wState.consecutiveIpFails = 0;
+        wState.currentWalletLabel = "-";
+        wState.ipStatus = `刚领#${msg.walletIdx}`;
+        const line = `[${now()}] [号#${msg.walletIdx}] 领水成功! 到账 ${msg.amount} FLOP, txHash=${msg.txHash}`;
+        pushLog(colorizeLine(prefix, line), line);
+        appendEventLog(
+          FAUCET_LOG_FILE,
+          `${prefix} [号#${msg.walletIdx}] 地址=${msg.address} | 到账 ${msg.amount} FLOP | txHash=${msg.txHash}`
+        );
+        scheduleRender();
+        return;
+      }
+
+      if (msg.type === "wallet_cooldown") {
+        const w = walletMap.get(msg.walletIdx);
+        if (w) {
+          delete poolState[w.address]?.nonce;
+          poolState[w.address] = { ...(poolState[w.address] || {}), nextRunAt: msg.nextRunAt };
+          savePoolState(poolState);
+          w.status = "cooling";
+          w.readyAt = msg.nextRunAt;
+          w.assignedWid = null;
+        }
+        wState.consecutiveIpFails = 0;
+        wState.currentWalletLabel = "-";
+        scheduleRender();
+        return;
+      }
+
+      if (msg.type === "wallet_ip_error") {
+        const w = walletMap.get(msg.walletIdx);
+        if (w) {
+          w.status = "queued";
+          w.assignedWid = null;
+          walletPool.push(w.idx);
+        }
+        wState.currentWalletLabel = "-";
+        wState.consecutiveIpFails++;
+
+        if (walletPool.length > totalIps && wState.consecutiveIpFails === 1) {
+          const line = `号#${msg.walletIdx}已回池，池内号多(${walletPool.length}>${totalIps})，换下一个号试探一次 (${msg.reason})...`;
+          pushLog(colorizeLine(prefix, line), line);
+          child.send({ type: "retry_next_wallet" });
+        } else {
+          const finalRestMs = Math.max(60_000, Number(msg.restMs) || 30 * 60 * 1000);
+          wState.consecutiveIpFails = 0;
+          wState.restingUntil = Date.now() + finalRestMs;
+          wState.restReason = msg.reason || "";
+          wState.ipStatus = `休息中(${Math.ceil(finalRestMs / 60_000)}m)`;
+          const reasonHint = walletPool.length <= totalIps ? "池内号<=IP数" : "连续2个号失败";
+          const line = `${msg.reason} (${reasonHint})，号#${msg.walletIdx}已回池，本IP休息 ${Math.ceil(finalRestMs / 60_000)}m`;
+          pushLog(colorizeLine(prefix, line), line);
+          child.send({ type: "ip_rest", restMs: finalRestMs, reason: msg.reason });
+        }
+        scheduleRender();
+      }
+    });
+
+    const forward = (stream, isErr) => {
+      let buf = "";
+      stream.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() || "";
+        for (const l of lines) {
+          if (!l.trim()) continue;
+          if (!isErr && l.startsWith("@@STATE ")) {
+            try {
+              const patch = JSON.parse(l.slice(8));
+              Object.assign(wState, patch);
+              scheduleRender();
+            } catch {}
+            continue;
+          }
+          if (isNoiseLine(l)) continue;
+          const routine = isRoutineLine(l);
+          pushLog(colorizeLine(prefix, l), l);
+          if (logMode === 0 || (logMode === 1 && isGoodNewsLine(l)) || !routine) {
+            scheduleRender();
+          }
+        }
+      });
+    };
+    forward(child.stdout, false);
+    forward(child.stderr, true);
+
+    child.on("exit", (code) => {
+      for (const w of walletMap.values()) {
+        if (w.status === "claiming" && w.assignedWid === wid) {
+          w.status = "queued";
+          w.assignedWid = null;
+          walletPool.push(w.idx);
+        }
+      }
+      wState.ipStatus = `已退出(${code})`;
+      pushLog(`${C.red}${prefix} 进程退出 (code=${code})${C.reset}`);
+      scheduleRender();
+    });
+
+    await sleep(totalIps >= 100 ? 400 : totalIps > 25 ? 800 : 1_500);
+  }
+}
+
+// ==================== 工作进程模式：单代理每次只跑 1 个号 ====================
+async function runWorker() {
+  const emitState = (patch) => console.log("@@STATE " + JSON.stringify(patch));
+  const proxyUrl = process.env.PROXY_URL;
+  setGlobalDispatcher(new ProxyAgent(proxyUrl));
+
+  let hostIp = "-";
+  try { hostIp = new URL(proxyUrl).hostname; } catch {}
+  try {
+    const ipInfo = await (await fetch("https://api.ipify.org?format=json", { signal: AbortSignal.timeout(15_000) })).json();
+    if (ipInfo?.ip) hostIp = ipInfo.ip;
+    emitState({ exitIp: hostIp, ipStatus: "就绪" });
+  } catch (e) {
+    emitState({ exitIp: hostIp, ipStatus: "测速超时" });
+    console.error(`代理检测超时 (${e.message})，将直接尝试领水验证...`);
+  }
+
+  await cryptoWaitReady();
+  const keyring = new Keyring({ type: "sr25519", ss58Format: FLOP_SS58_FORMAT });
+
+  const rpcCall = (payload, expectedTypes) =>
+    new Promise((resolve) => {
+      const onMsg = (msg) => {
+        if (!msg || !expectedTypes.includes(msg.type)) return;
+        process.removeListener("message", onMsg);
+        resolve(msg);
+      };
+      process.on("message", onMsg);
+      process.send(payload);
+    });
+
+  async function claimOnceForWallet(pair, addr, tag, initNonce) {
+    const maxPending = 100;
+    let consecutiveErrors = 0;
+    let nonce = initNonce;
+
+    while (true) {
+      try {
+        const r = await fetch(`${TESTNET.faucet}/limits`, { signal: AbortSignal.timeout(15_000) });
+        if (r.status === 429) {
+          const w = Math.max(180, Number(r.headers.get("retry-after") || 3600) + 30);
+          return { outcome: "ip_error", reason: "429限流", restMs: w * 1000 };
+        }
+        if (!r.ok) {
+          consecutiveErrors++;
+          if (consecutiveErrors >= 3) {
+            return { outcome: "ip_error", reason: `连续HTTP ${r.status}`, restMs: 30 * 60 * 1000 };
+          }
+          await sleep(30_000); continue;
+        }
+        const d = await r.json();
+        const pending = Number(d?.faucet?.pendingGrants ?? 999);
+        const remaining = BigInt(d?.faucet?.dailyCap?.remainingFlop ?? "0");
+        if (d?.faucet?.status !== "open" || d?.signingHeld || remaining <= 0n || pending > maxPending) {
+          emitState({ ipStatus: `拥堵(p=${pending})` });
+          console.log(`[${now()}] ${tag} 暂不出手 (pending=${pending})，等 30s...`);
+          await sleep(30_000); continue;
+        }
+
+        if (!nonce) {
+          nonce = String(Date.now());
+          process.send({ type: "save_nonce", address: addr, nonce });
+        }
+
+        emitState({ ipStatus: "发起领水中" });
+        console.log(`[${now()}] ${tag} 队列允许 (pending=${pending})，发起签名领水...`);
+        const res = await claimTestnetAgentFunds(addr, { nonce, sign: (m) => u8aToHex(pair.sign(m)) });
+        consecutiveErrors = 0;
+
+        if (res.outcome === "accepted") {
+          return { outcome: "accepted", amount: res.amount, txHash: res.txHash };
+        }
+        if (res.status === 429) {
+          const w = Math.max(180, Number(res.retryAfterSeconds || 3600) + 30);
+          const reasonStr = String(res.reason || "").toLowerCase();
+          if (reasonStr.includes("agent") || reasonStr.includes("address") || (w > 7200 && !reasonStr.includes("ip"))) {
+            return { outcome: "wallet_cooldown", nextRunAt: Date.now() + w * 1000, reason: res.reason || "429" };
+          }
+          return {
+            outcome: "ip_error",
+            reason: reasonStr.includes("ip") ? "IP24h上限" : "429限流",
+            restMs: w * 1000,
+          };
+        }
+        if (res.outcome === "unknown" || res.status === 503) {
+          emitState({ ipStatus: "排队重试中" });
+          console.log(`[${now()}] ${tag} 水龙头繁忙，保留 nonce，30s 后重试...`);
+          await sleep(30_000); continue;
+        }
+        if (res.outcome === "refused") {
+          if (res.reason === "agent_spend_missing") {
+            return { outcome: "wallet_cooldown", nextRunAt: Date.now() + 25 * 60 * 1000, reason: res.reason };
+          }
+          if (res.nextEligibleAt) {
+            const nextTs = Date.parse(res.nextEligibleAt) + 60_000;
+            if (String(res.reason || "").toLowerCase().includes("ip")) {
+              return { outcome: "ip_error", reason: "IP24h上限", restMs: Math.max(300_000, nextTs - Date.now()) };
+            }
+            return { outcome: "wallet_cooldown", nextRunAt: nextTs, reason: res.reason || "冷却中" };
+          }
+          return { outcome: "ip_error", reason: res.reason || res.error || "被拒", restMs: 5 * 60 * 1000 };
+        }
+        await sleep(60_000);
+      } catch (e) {
+        consecutiveErrors++;
+        emitState({ ipStatus: `异常(${consecutiveErrors}/3)` });
+        console.log(`[${now()}] ${tag} 领水异常 (${consecutiveErrors}/3): ${e.message}`);
+        if (consecutiveErrors >= 3) {
+          return { outcome: "ip_error", reason: "连续异常3次", restMs: 30 * 60 * 1000 };
+        }
+        await sleep(30_000);
+      }
+    }
+  }
+
+  while (true) {
+    const task = await rpcCall({ type: "take_wallet" }, ["assign_wallet", "no_wallet"]);
+    if (task.type === "no_wallet") {
+      emitState({ ipStatus: "池空待命", currentWalletLabel: "-" });
+      await sleep(30_000);
+      continue;
+    }
+
+    const pair = keyring.addFromUri(task.mnemonic);
+    const tag = `[号#${task.walletIdx}]`;
+
+    let status;
+    try {
+      status = await getOnChainFreeFlop(task.address);
+    } catch (e) {
+      console.log(`[${now()}] ${tag} 查余额异常: ${e.message}`);
+      const decision = await rpcCall(
+        { type: "wallet_ip_error", walletIdx: task.walletIdx, address: task.address, reason: "查余额超时", restMs: 10 * 60 * 1000 },
+        ["retry_next_wallet", "ip_rest"]
+      );
+      if (decision.type === "ip_rest") await sleep(decision.restMs);
+      continue;
+    }
+
+    process.send({
+      type: "wallet_snapshot",
+      walletIdx: task.walletIdx,
+      address: task.address,
+      free: status.free,
+      reserved: status.reserved,
+      vouchers: status.vouchers,
+    });
+
+    if (status.free >= MIN_INFER_FLOP) {
+      console.log(`[${now()}] ${tag} 已有余额 ${status.free} FLOP，送去推理池，切下一个号`);
+      process.send({ type: "wallet_funded", walletIdx: task.walletIdx, address: task.address, free: status.free, vouchers: status.vouchers });
+      continue;
+    }
+    if (status.reserved >= 0.5 || (status.free > 0.001 && status.vouchers === 0)) {
+      console.log(`[${now()}] ${tag} 通道锁定/未结算 (free=${status.free}, reserved=${status.reserved})，切下一个号`);
+      process.send({ type: "wallet_locked", walletIdx: task.walletIdx, address: task.address, free: status.free, vouchers: status.vouchers });
+      continue;
+    }
+
+    const claimRes = await claimOnceForWallet(pair, task.address, tag, task.nonce);
+    if (claimRes.outcome === "accepted") {
+      process.send({
+        type: "wallet_claimed",
+        walletIdx: task.walletIdx,
+        address: task.address,
+        amount: claimRes.amount,
+        txHash: claimRes.txHash,
+      });
+      await sleep(15_000);
+    } else if (claimRes.outcome === "wallet_cooldown") {
+      console.log(`[${now()}] ${tag} 钱包冷却中 (${claimRes.reason})，放回冷却等待并切下一个号`);
+      process.send({
+        type: "wallet_cooldown",
+        walletIdx: task.walletIdx,
+        address: task.address,
+        nextRunAt: claimRes.nextRunAt,
+        reason: claimRes.reason,
+      });
+    } else if (claimRes.outcome === "ip_error") {
+      const decision = await rpcCall(
+        {
+          type: "wallet_ip_error",
+          walletIdx: task.walletIdx,
+          address: task.address,
+          reason: claimRes.reason,
+          restMs: claimRes.restMs,
+        },
+        ["retry_next_wallet", "ip_rest"]
+      );
+      if (decision.type === "ip_rest") {
+        await sleep(decision.restMs);
+        emitState({ restingUntil: 0, ipStatus: "休眠醒来" });
+      }
+    }
+  }
+}
+
+// ==================== 短生命子进程：走指定代理完成单次防女巫推理 ====================
+async function runInferWorker() {
+  setGlobalDispatcher(new ProxyAgent(process.env.PROXY_URL));
+  const payload = JSON.parse(process.env.INFER_PAYLOAD || "{}");
+  await cryptoWaitReady();
+  const keyring = new Keyring({ type: "sr25519", ss58Format: FLOP_SS58_FORMAT });
+  const pair = keyring.addFromUri(payload.mnemonic);
+  let api = null;
+  try {
+    api = await connectInferRpc(payload.rpc, 35_000);
+    const res = await runDirectSession({
+      api,
+      signer: pair,
+      miner: payload.miner,
+      endpoint: payload.endpoint,
+      model: payload.model,
+      prompt: payload.prompt || "Explain how Proof of Useful Inference, compute channels, and settlement work on FLOP Network in a clear paragraph.",
+      maxFlop: parseFlopToRaw(payload.spendFlop),
+      maxTokens: Number(payload.maxTokens) || 128,
+      via: payload.via || "force",
+      ...(payload.indexerUrl ? { indexerUrl: payload.indexerUrl } : {}),
+    });
+    if (process.send) process.send({ type: "infer_ok", channelId: String(res.channelId) });
+    await sleep(200);
+  } catch (e) {
+    if (process.send) process.send({ type: "infer_err", message: formatErr(e) });
+    await sleep(200);
+    process.exitCode = 1;
+  } finally {
+    if (api) await api.disconnect().catch(() => {});
+  }
+}
+
+if (process.env.FLOP_POOL_INFER === "1") {
+  runInferWorker().catch((e) => { console.error("InferWorker Fatal:", e?.message || e); process.exit(1); });
+} else if (process.env.FLOP_POOL_WORKER === "1") {
+  runWorker().catch((e) => { console.error("Worker Fatal:", e?.message || e); process.exit(1); });
+} else {
+  runMaster().catch((e) => { console.error("Master Fatal:", e?.message || e); process.exit(1); });
+}
