@@ -3,3 +3,4 @@
 # 当官方 /pick 无名额或触发 503 拥堵时，会自动分流到下面满足金额条件的矿工：
 
 5GZb89uEtBqGbQamcfPN6sw1jwCYaeZvH6fgmFuQKk65axZN,https://ubuntu.tail31a53a.ts.net,qwen/qwen3-4b,0.8,2
+5EUZwoUcAdptDE73uAThLWTECbFV97X5KsN6enPiwobWgLe5,https://appliances-graduated-freedom-rights.trycloudflare.com,qwen/qwen3-8b,0.5,2
