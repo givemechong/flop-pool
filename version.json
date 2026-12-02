@@ -1,0 +1,19 @@
+{
+  "version": "v2.2",
+  "updatedAt": "2026-12-03T02:43:00+08:00",
+  "notes": "支持 GitHub 远程矿工热更新 + 启动自动检查 SHA-256 更新",
+  "files": {
+    "flop-pool.mjs": {
+      "sha256": "da6dd6479f0662d281531c739aec741ac8fbb572a9946fb49ec55b055bbe9994",
+      "bytes": 70145
+    },
+    "patch-sdk.mjs": {
+      "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
+      "bytes": 6721
+    },
+    "custom_miners.txt": {
+      "sha256": "b32402352aef37d4425b1d8420f523cbad3bcc154684c6412b9e6acffde05114",
+      "bytes": 401
+    }
+  }
+}
