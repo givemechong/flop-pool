@@ -15,7 +15,7 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v2.2";
+const SCRIPT_VERSION = "v2.3";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -999,6 +999,7 @@ async function runMaster() {
           via: m.offerOnly ? "offer" : "auto",
           source: "FLOPMesh",
           maxConcurrency: MAX_MINER_CONCURRENCY,
+          maxDurationSeconds: Number(m.maxDurationSeconds) > 0 ? Number(m.maxDurationSeconds) : undefined,
         },
         model: m.model,
       };
@@ -1037,10 +1038,10 @@ async function runMaster() {
       }
 
       const spendFlop = status.free >= 3.6
-        ? Math.min(9.9, Math.floor((status.free - 0.15) * 10) / 10)
+        ? Math.min(9.8, Math.floor((status.free - 0.2) * 10) / 10)
         : status.free >= 0.96
-          ? 0.9
-          : Math.max(0.75, Math.floor((status.free - 0.06) * 100) / 100);
+          ? 0.8
+          : Math.max(0.7, Math.floor((status.free - 0.12) * 100) / 100);
 
       const picked = await pickMinerForSpend(spendFlop);
       if (!picked) {
@@ -1100,6 +1101,7 @@ async function runMaster() {
             rpc: pick.rpc || "",
             via: pick.via || "force",
             ...(pick.indexerUrl ? { indexerUrl: pick.indexerUrl } : {}),
+            ...(pick.maxDurationSeconds ? { maxDurationSeconds: pick.maxDurationSeconds } : {}),
           });
         } else {
           api = await connectInferRpc(pick.rpc, 35_000);
@@ -1114,6 +1116,7 @@ async function runMaster() {
             maxTokens,
             via: pick.via || "force",
             ...(pick.indexerUrl ? { indexerUrl: pick.indexerUrl } : {}),
+            ...(pick.maxDurationSeconds ? { maxDurationSeconds: pick.maxDurationSeconds } : {}),
           });
         }
         masterLog(`${tag}${proxyTag}${srcTag} 推理结算成功! channelId=${res.channelId}`, true);
@@ -1138,7 +1141,7 @@ async function runMaster() {
         );
       } catch (err) {
         const errText = formatErr(err);
-        if (/503|"busy"|congested|acknowledgement timed out/i.test(errText)) {
+        if (/503|"busy"|congested|acknowledgement timed out|no live signed offer|no active calibration/i.test(errText)) {
           minerBusyUntil.set(pick.miner, Date.now() + 5 * 60 * 1000);
         }
         masterLog(`${tag}${proxyTag}${srcTag} 推理失败: ${errText}，复查余额...`, true);
@@ -1839,6 +1842,7 @@ async function runInferWorker() {
       maxTokens: Number(payload.maxTokens) || 128,
       via: payload.via || "force",
       ...(payload.indexerUrl ? { indexerUrl: payload.indexerUrl } : {}),
+      ...(payload.maxDurationSeconds ? { maxDurationSeconds: Number(payload.maxDurationSeconds) } : {}),
     });
     if (process.send) process.send({ type: "infer_ok", channelId: String(res.channelId) });
     await sleep(200);
