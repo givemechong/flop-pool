@@ -15,7 +15,7 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v2.3";
+const SCRIPT_VERSION = "v2.4";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -427,6 +427,8 @@ async function runMaster() {
 
   const minerLocks = new Map(); // miner -> Set<walletIdx>
   let activeInferCount = 0;
+  let networkGasMultiplier = null; // number | null
+  let gasRefreshing = false;
 
   let renderTimer = null;
   const renderScreen = () => {
@@ -454,6 +456,14 @@ async function runMaster() {
     }
     const activeIps = totalIps - restingIps;
 
+    const gasStr = networkGasMultiplier === null
+      ? `${C.dim}--${C.reset}`
+      : networkGasMultiplier <= 1.5
+        ? `${C.green}${networkGasMultiplier.toFixed(2)}x(低)${C.reset}`
+        : networkGasMultiplier <= 3.5
+          ? `${C.yellow}${networkGasMultiplier.toFixed(2)}x(中)${C.reset}`
+          : `${C.red}${networkGasMultiplier.toFixed(2)}x(高)${C.reset}`;
+
     const tableLines = [];
     tableLines.push(`${C.bold}==================== [${now()} | 已运行 ${formatUptime(nowTs - startedAt)}] 方案B · 动态钱包池 ${SCRIPT_VERSION} (${totalIps} IP / ${totalWallets} 钱包) ====================${C.reset}`);
     tableLines.push(
@@ -465,6 +475,7 @@ async function runMaster() {
       `Voucher: ${C.green}${totalVouchers.toFixed(1)}${C.reset} | ` +
       `活跃IP: ${C.cyan}${activeIps}/${totalIps}${C.reset}` +
       (restingIps > 0 ? ` ${C.red}(休息${restingIps})${C.reset}` : "") +
+      ` | Gas: ${gasStr}` +
       ` | 推理: ${inferViaProxy ? `${C.cyan}代理${C.reset}` : `${C.dim}直连${C.reset}`}` +
       `  ${C.dim}(←/→调宽 · D切换 · P推理 · I列宽 · S导出)${C.reset}`
     );
@@ -623,6 +634,41 @@ async function runMaster() {
   const scheduleRender = () => {
     if (!renderTimer) renderTimer = setTimeout(renderScreen, 250);
   };
+
+  async function refreshNetworkGas() {
+    if (gasRefreshing) return;
+    gasRefreshing = true;
+    try {
+      try {
+        const resp = await fetch("https://scfxnodes.com/api/session-offers?limit=1", {
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (resp.ok) {
+          const json = await resp.json();
+          const fm = Number(json?.feeMultiplier);
+          if (Number.isFinite(fm) && fm > 0) {
+            networkGasMultiplier = fm;
+            scheduleRender();
+            return;
+          }
+        }
+      } catch {}
+      let api = null;
+      try {
+        api = await connectRpcWithTimeout(20_000, TESTNET.rpc);
+        const raw = await api.query.transactionPayment.nextFeeMultiplier();
+        const fm = Number(raw.toString()) / 1e18;
+        if (Number.isFinite(fm) && fm > 0) {
+          networkGasMultiplier = fm;
+          scheduleRender();
+        }
+      } catch {} finally {
+        if (api) await api.disconnect().catch(() => {});
+      }
+    } finally {
+      gasRefreshing = false;
+    }
+  }
 
   const restoreTerminal = () => {
     if (process.stdout.isTTY) process.stdout.write("\x1b[?25h");
@@ -1415,6 +1461,8 @@ async function runMaster() {
   setInterval(() => backgroundSyncAllVouchers().catch(() => {}), 30 * 60 * 1000);
   refreshRemoteCustomMiners().catch(() => {});
   setInterval(() => refreshRemoteCustomMiners().catch(() => {}), 5 * 60 * 1000);
+  refreshNetworkGas().catch(() => {});
+  setInterval(() => refreshNetworkGas().catch(() => {}), 60_000);
   setTimeout(() => rescueLockedChannels().catch(() => {}), 45_000);
   setInterval(() => rescueLockedChannels().catch(() => {}), 10 * 60 * 1000);
 

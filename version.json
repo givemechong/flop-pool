@@ -1,11 +1,11 @@
 {
-  "version": "v2.3",
-  "updatedAt": "2026-12-03T03:08:00+08:00",
-  "notes": "适配高Gas费率(小号0.8 FLOP/大号留0.2 FLOP) + 自动拉黑无报价FLOPMesh矿工",
+  "version": "v2.4",
+  "updatedAt": "2026-12-03T03:36:00+08:00",
+  "notes": "顶部状态栏新增实时全网 Gas 倍数监控 (低/中/高颜色区分)",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "b0a60f827b074812c9cce4d49f6fae39e8d4b7fe3df9c67d8d810fd21fcf2b83",
-      "bytes": 70592
+      "sha256": "9e5d6a4cf30a52bfc423a08aa9892babd4985c09e36f4daf784c7046d0167d3f",
+      "bytes": 72229
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
