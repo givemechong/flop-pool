@@ -16,8 +16,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v3.0";
-const SCRIPT_CHANGELOG = "单进程低内存架构(10~2000+IP仅1个进程/200号20GB→300MB) + Fail-Closed防串IP + 千号大户汇总看板";
+const SCRIPT_VERSION = "v3.1";
+const SCRIPT_CHANGELOG = "展示fetch failed真实底层原因 + 异常自动重建ProxyAgent + 千号跳过ipify秒启与温和25并发";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -183,7 +183,8 @@ function isNoiseLine(l) {
 
 function formatErr(e, depth = 0) {
   if (!e) return "";
-  const msg = e?.message || String(e);
+  const rawMsg = e?.message || String(e);
+  const msg = e?.code && !rawMsg.includes(String(e.code)) ? `[${e.code}] ${rawMsg}` : rawMsg;
   if (depth >= 3) return msg;
   const parts = [];
   if (Array.isArray(e?.errors) && e.errors.length > 0) {
@@ -519,7 +520,7 @@ async function runMaster() {
   }
 
   const maxTotalInferences = totalIps >= 500 ? 12 : MAX_TOTAL_INFERENCES;
-  const maxClaimConcurrency = totalIps >= 500 ? 40 : totalIps >= 100 ? 30 : Math.max(1, totalIps);
+  const maxClaimConcurrency = totalIps >= 500 ? 25 : totalIps >= 100 ? 20 : Math.max(1, totalIps);
   const claimGate = createSemaphore(maxClaimConcurrency);
 
   let inferViaProxy = process.env.INFER_VIA_PROXY === "1";
@@ -1909,21 +1910,22 @@ async function runMaster() {
     const runWithProxy = (fn) =>
       proxyContext.run({ wid, proxyUrl: wState.proxyUrl, agent: getAgent() }, fn);
 
-    try {
-      const ipTimeout = totalIps > 240 ? 8_000 : 15_000;
-      const ipInfo = await claimGate(() =>
-        runWithProxy(async () => {
-          const r = await fetch("https://api.ipify.org?format=json", { signal: AbortSignal.timeout(ipTimeout) });
-          return await r.json();
-        })
-      );
-      if (ipInfo?.ip) wState.exitIp = ipInfo.ip;
-      wState.ipStatus = "就绪";
-    } catch (e) {
-      wState.ipStatus = "测速超时";
-      if (totalIps <= 240) {
-        workerLog(prefix, `[${now()}] 代理检测超时 (${e.message})，将直接尝试领水验证...`);
+    if (totalIps <= 240) {
+      try {
+        const ipInfo = await claimGate(() =>
+          runWithProxy(async () => {
+            const r = await fetch("https://api.ipify.org?format=json", { signal: AbortSignal.timeout(15_000) });
+            return await r.json();
+          })
+        );
+        if (ipInfo?.ip) wState.exitIp = ipInfo.ip;
+        wState.ipStatus = "就绪";
+      } catch (e) {
+        wState.ipStatus = "测速超时";
+        workerLog(prefix, `[${now()}] 代理检测超时 (${formatErr(e)})，将直接尝试领水验证...`);
       }
+    } else {
+      wState.ipStatus = "就绪";
     }
     scheduleRender();
 
@@ -1964,9 +1966,10 @@ async function runMaster() {
             })
           );
         } catch (e) {
+          releaseAgent();
           consecutiveErrors++;
           wState.ipStatus = `异常(${consecutiveErrors}/3)`;
-          workerLog(prefix, `[${now()}] ${tag} 领水异常 (${consecutiveErrors}/3): ${e.message}`);
+          workerLog(prefix, `[${now()}] ${tag} 领水异常 (${consecutiveErrors}/3): ${formatErr(e)}`);
           if (consecutiveErrors >= 3) {
             return { outcome: "ip_error", reason: "连续异常3次", restMs: 30 * 60 * 1000 };
           }
@@ -2091,7 +2094,7 @@ async function runMaster() {
         try {
           status = await claimGate(() => runWithProxy(() => getOnChainFreeFlop(w.address)));
         } catch (e) {
-          workerLog(prefix, `[${now()}] ${tag} 查余额异常: ${e.message}`);
+          workerLog(prefix, `[${now()}] ${tag} 查余额异常: ${formatErr(e)}`);
           await handleIpError(w, "查余额超时", 10 * 60 * 1000);
           continue;
         }

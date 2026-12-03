@@ -1,12 +1,12 @@
 {
-  "version": "v3.0",
+  "version": "v3.1",
   "urgency": "recommended",
-  "updatedAt": "2026-12-03T23:00:00+08:00",
-  "notes": "[建议更新/抽空重开] 单进程低内存全新架构：支持10~2000+IP仅占1个进程(200号内存20GB→300MB)，千号自动切大户看板，Fail-Closed防串IP",
+  "updatedAt": "2026-12-03T23:48:00+08:00",
+  "notes": "[建议更新/抽空重开] 展示fetch failed底层原因 + 异常自动重建代理连接 + 千号跳过ipify秒启与温和25并发",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "0d2a34d6cd6bfbf646c26495f078d71c1c3c8df515fd210d36cafa5ca08b540d",
-      "bytes": 86531
+      "sha256": "5824a85b81f35a5812d999dbfe962784d3b93adc42bea95099546a3a29dd75dd",
+      "bytes": 86663
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
