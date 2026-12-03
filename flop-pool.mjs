@@ -15,8 +15,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v2.9";
-const SCRIPT_CHANGELOG = "版本号严格大小比较(防CDN旧缓存误推旧版/降级) + 同步优化自动更新器";
+const SCRIPT_VERSION = "v2.10";
+const SCRIPT_CHANGELOG = "新增版本更新紧急程度分级提醒(紧急红/建议黄/可选青)，一眼判断要不要重开";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -436,8 +436,16 @@ async function runMaster() {
   let gasRefreshing = false;
   let remoteLatestVersion = "";
   let remoteLatestNotes = "";
+  let remoteLatestUrgency = "recommended";
   let lastNotifiedRemoteVersion = "";
   let versionChecking = false;
+  const getUrgencyMeta = (urg) => (
+    urg === "urgent"
+      ? { color: C.red, badge: "紧急:建议立即重开", logTag: "紧急更新/建议立即关窗重开" }
+      : urg === "optional"
+        ? { color: C.cyan, badge: "可选:不用重开", logTag: "可选更新/无需专门重开" }
+        : { color: C.yellow, badge: "建议抽空重开", logTag: "建议更新/抽空重开即可" }
+  );
 
   const inferenceSuccessEvents = []; // { ts: number, isLarge: boolean }
   let totalSmallSuccess = 0;
@@ -509,8 +517,9 @@ async function runMaster() {
           ? `${C.yellow}${networkGasMultiplier.toFixed(2)}x(中)${C.reset}`
           : `${C.red}${networkGasMultiplier.toFixed(2)}x(高)${C.reset}`;
 
-    const updateBadge = remoteLatestVersion && remoteLatestVersion !== SCRIPT_VERSION
-      ? ` ${C.yellow}【有新版 ${remoteLatestVersion}，重开自动更新】${C.reset}${C.bold}`
+    const urgencyMeta = getUrgencyMeta(remoteLatestUrgency);
+    const updateBadge = remoteLatestVersion && compareVersions(remoteLatestVersion, SCRIPT_VERSION) > 0
+      ? ` ${urgencyMeta.color}【有新版 ${remoteLatestVersion} · ${urgencyMeta.badge}】${C.reset}${C.bold}`
       : "";
     const tableLines = [];
     tableLines.push(`${C.bold}==================== [${now()} | 已运行 ${formatUptime(nowTs - startedAt)}] 方案B · 动态钱包池 ${SCRIPT_VERSION}${updateBadge} (${totalIps} IP / ${totalWallets} 钱包) ====================${C.reset}`);
@@ -747,14 +756,18 @@ async function runMaster() {
           if (compareVersions(remoteVer, SCRIPT_VERSION) > 0) {
             remoteLatestVersion = remoteVer;
             remoteLatestNotes = String(json?.notes || "").trim();
+            const rawUrg = String(json?.urgency || "recommended").trim().toLowerCase();
+            remoteLatestUrgency = (rawUrg === "urgent" || rawUrg === "optional" || rawUrg === "recommended") ? rawUrg : "recommended";
             if (lastNotifiedRemoteVersion !== remoteVer) {
               lastNotifiedRemoteVersion = remoteVer;
+              const { color: urgColor, logTag: urgTag } = getUrgencyMeta(remoteLatestUrgency);
               const notePart = remoteLatestNotes ? `（${remoteLatestNotes}）` : "";
-              pushLog(`${C.cyan}[${now()}] [新版本] 发现新版 ${remoteVer}${notePart}，请关闭窗口重新打开即可自动更新！${C.reset}`, "启动方案B");
+              pushLog(`${urgColor}[${now()}] [新版本][${urgTag}] 发现新版 ${remoteVer}${notePart}，关闭重开即可自动更新！${C.reset}`, "启动方案B");
             }
             scheduleRender();
           } else {
             remoteLatestVersion = "";
+            remoteLatestUrgency = "recommended";
             scheduleRender();
           }
           return;

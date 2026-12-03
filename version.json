@@ -1,11 +1,12 @@
 {
-  "version": "v2.9",
-  "updatedAt": "2026-12-03T18:45:00+08:00",
-  "notes": "版本号严格大小比较(防CDN旧缓存误推旧版/降级) + 同步优化自动更新器",
+  "version": "v2.10",
+  "urgency": "optional",
+  "updatedAt": "2026-12-03T19:00:00+08:00",
+  "notes": "[可选更新/无需重开] 新增版本更新紧急程度分级提醒(紧急红/建议黄/可选青)，一眼判断要不要重开",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "abfacc92430ad46d3c571891089ddbbf7ba2264f038ada647882d278477da5d4",
-      "bytes": 79722
+      "sha256": "a6d713d68a9e07088c84206205316c40ff694b2e5e1a0cf4512957e685679e39",
+      "bytes": 80634
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
