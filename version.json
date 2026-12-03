@@ -1,12 +1,12 @@
 {
-  "version": "v3.1",
+  "version": "v3.2",
   "urgency": "recommended",
-  "updatedAt": "2026-12-03T23:48:00+08:00",
-  "notes": "[建议更新/抽空重开] 展示fetch failed底层原因 + 异常自动重建代理连接 + 千号跳过ipify秒启与温和25并发",
+  "updatedAt": "2026-12-04T00:00:00+08:00",
+  "notes": "[建议更新/抽空重开] 全新未领水钱包跳过RPC查余额直奔领水 + 公共RPC超时不再误罚健康IP休息10分钟",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "5824a85b81f35a5812d999dbfe962784d3b93adc42bea95099546a3a29dd75dd",
-      "bytes": 86663
+      "sha256": "b34a9e66058ef35167e0a9d8b5ddc98eeda66f493560dd5b86a6fd5290afe3b7",
+      "bytes": 87460
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",

@@ -16,8 +16,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v3.1";
-const SCRIPT_CHANGELOG = "展示fetch failed真实底层原因 + 异常自动重建ProxyAgent + 千号跳过ipify秒启与温和25并发";
+const SCRIPT_VERSION = "v3.2";
+const SCRIPT_CHANGELOG = "全新未领水钱包跳过RPC查余额直奔领水 + 公共RPC超时不再误罚健康IP休息10分钟";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -2089,39 +2089,60 @@ async function runMaster() {
         wState.restReason = "";
         scheduleRender();
 
+        const savedMeta = poolState[w.address] || {};
+        const isBrandNewWallet =
+          !savedMeta.lastClaimAt &&
+          !savedMeta.lastDoneAt &&
+          Number(w.free || 0) === 0 &&
+          Number(w.reserved || 0) === 0 &&
+          Number(w.voucher || 0) === 0;
+
         const tag = `[号#${wIdx}]`;
-        let status;
-        try {
-          status = await claimGate(() => runWithProxy(() => getOnChainFreeFlop(w.address)));
-        } catch (e) {
-          workerLog(prefix, `[${now()}] ${tag} 查余额异常: ${formatErr(e)}`);
-          await handleIpError(w, "查余额超时", 10 * 60 * 1000);
-          continue;
-        }
+        if (!isBrandNewWallet) {
+          let status;
+          try {
+            status = await claimGate(() => runWithProxy(() => getOnChainFreeFlop(w.address)));
+          } catch (e) {
+            const errText = formatErr(e);
+            workerLog(prefix, `[${now()}] ${tag} 查余额异常: ${errText}`);
+            if (/RPC连接超时|RPC查余额超时/i.test(errText)) {
+              w.status = "queued";
+              w.assignedWid = null;
+              walletPool.push(w.idx);
+              wState.currentWalletLabel = "-";
+              wState.ipStatus = "RPC拥堵稍候";
+              scheduleRender();
+              await sleep(20_000);
+              continue;
+            }
+            await handleIpError(w, "查余额超时", 10 * 60 * 1000);
+            continue;
+          }
 
-        syncWalletMetrics(w, status, true);
-        scheduleRender();
-
-        if (status.free >= MIN_INFER_FLOP) {
-          workerLog(prefix, `[${now()}] ${tag} 已有余额 ${status.free} FLOP，送去推理池，切下一个号`);
-          w.status = "funded";
-          w.assignedWid = null;
-          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() });
-          wState.consecutiveIpFails = 0;
-          wState.currentWalletLabel = "-";
+          syncWalletMetrics(w, status, true);
           scheduleRender();
-          continue;
-        }
 
-        if (status.reserved >= 0.4 || (status.free > 0.001 && status.free < 0.4 && status.vouchers === 0)) {
-          workerLog(prefix, `[${now()}] ${tag} 通道锁定/未结算 (free=${status.free}, reserved=${status.reserved})，切下一个号`);
-          w.status = "channel_locked";
-          w.readyAt = Date.now() + 25 * 60 * 1000;
-          w.assignedWid = null;
-          wState.consecutiveIpFails = 0;
-          wState.currentWalletLabel = "-";
-          scheduleRender();
-          continue;
+          if (status.free >= MIN_INFER_FLOP) {
+            workerLog(prefix, `[${now()}] ${tag} 已有余额 ${status.free} FLOP，送去推理池，切下一个号`);
+            w.status = "funded";
+            w.assignedWid = null;
+            inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() });
+            wState.consecutiveIpFails = 0;
+            wState.currentWalletLabel = "-";
+            scheduleRender();
+            continue;
+          }
+
+          if (status.reserved >= 0.4 || (status.free > 0.001 && status.free < 0.4 && status.vouchers === 0)) {
+            workerLog(prefix, `[${now()}] ${tag} 通道锁定/未结算 (free=${status.free}, reserved=${status.reserved})，切下一个号`);
+            w.status = "channel_locked";
+            w.readyAt = Date.now() + 25 * 60 * 1000;
+            w.assignedWid = null;
+            wState.consecutiveIpFails = 0;
+            wState.currentWalletLabel = "-";
+            scheduleRender();
+            continue;
+          }
         }
 
         const claimRes = await claimOnceForWallet(w, poolState[w.address]?.nonce || null);
