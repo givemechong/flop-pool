@@ -15,8 +15,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v2.7";
-const SCRIPT_CHANGELOG = "按Gas动态精准发0.9首单防白烧Gas + 修复FLOPMesh大单报价冲突 + 24h大小额成功计数与挂机新版提醒";
+const SCRIPT_VERSION = "v2.8";
+const SCRIPT_CHANGELOG = "紧急下线异常矿工5EUZwoUc(@zaijin338191，ACK超时/403白烧Gas)，保护小额钱包余额";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";

@@ -4,4 +4,6 @@
 
 # 已离线(SSL断连)，恢复后再取消注释：
 # 5GZb89uEtBqGbQamcfPN6sw1jwCYaeZvH6fgmFuQKk65axZN,https://ubuntu.tail31a53a.ts.net,qwen/qwen3-4b,0.8,2
-5EUZwoUcAdptDE73uAThLWTECbFV97X5KsN6enPiwobWgLe5,https://appliances-graduated-freedom-rights.trycloudflare.com,qwen/qwen3-8b,0.5,2
+
+# 矿工服务侧异常(ACK_TIMEOUT/403，白烧Gas)，待矿工修复后再恢复：
+# 5EUZwoUcAdptDE73uAThLWTECbFV97X5KsN6enPiwobWgLe5,https://appliances-graduated-freedom-rights.trycloudflare.com,qwen/qwen3-8b,0.5,2
