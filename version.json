@@ -1,11 +1,11 @@
 {
-  "version": "v2.8",
-  "updatedAt": "2026-12-03T17:50:00+08:00",
-  "notes": "紧急下线异常矿工5EUZwoUc(ACK超时/403白烧Gas)，保护小额钱包余额",
+  "version": "v2.9",
+  "updatedAt": "2026-12-03T18:45:00+08:00",
+  "notes": "版本号严格大小比较(防CDN旧缓存误推旧版/降级) + 同步优化自动更新器",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "de8e006f215a99ff9335ce479a147c6534437d8451738141cab1bee8686f20d3",
-      "bytes": 79279
+      "sha256": "abfacc92430ad46d3c571891089ddbbf7ba2264f038ada647882d278477da5d4",
+      "bytes": 79722
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",

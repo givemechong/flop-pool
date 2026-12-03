@@ -15,8 +15,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v2.8";
-const SCRIPT_CHANGELOG = "紧急下线异常矿工5EUZwoUc(@zaijin338191，ACK超时/403白烧Gas)，保护小额钱包余额";
+const SCRIPT_VERSION = "v2.9";
+const SCRIPT_CHANGELOG = "版本号严格大小比较(防CDN旧缓存误推旧版/降级) + 同步优化自动更新器";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -719,6 +719,17 @@ async function runMaster() {
     }
   }
 
+  function compareVersions(a, b) {
+    const pa = String(a || "").replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+    const pb = String(b || "").replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+      const diff = (pa[i] || 0) - (pb[i] || 0);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  }
+
   async function checkRemoteNewVersion() {
     if (versionChecking) return;
     versionChecking = true;
@@ -733,7 +744,7 @@ async function runMaster() {
           const json = await resp.json();
           const remoteVer = typeof json?.version === "string" ? json.version.trim() : "";
           if (!remoteVer) continue;
-          if (remoteVer !== SCRIPT_VERSION) {
+          if (compareVersions(remoteVer, SCRIPT_VERSION) > 0) {
             remoteLatestVersion = remoteVer;
             remoteLatestNotes = String(json?.notes || "").trim();
             if (lastNotifiedRemoteVersion !== remoteVer) {
