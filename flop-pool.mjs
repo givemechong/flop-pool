@@ -15,7 +15,7 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v2.4";
+const SCRIPT_VERSION = "v2.6";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -34,7 +34,7 @@ const REFUND_LOG_FILE = path.resolve(process.cwd(), "refund.log");
 const ONE_FLOP = 10n ** 18n;
 const MAX_MINER_CONCURRENCY = 3;
 const MAX_TOTAL_INFERENCES = 6;
-const MIN_INFER_FLOP = 0.85;
+const MIN_INFER_FLOP = 0.60;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => new Date().toLocaleTimeString();
@@ -430,6 +430,41 @@ async function runMaster() {
   let networkGasMultiplier = null; // number | null
   let gasRefreshing = false;
 
+  const inferenceSuccessEvents = []; // { ts: number, isLarge: boolean }
+  let totalSmallSuccess = 0;
+  let totalLargeSuccess = 0;
+  let sessionSmallSuccess = 0;
+  let sessionLargeSuccess = 0;
+  try {
+    if (fs.existsSync(INFERENCE_LOG_FILE)) {
+      const lines = fs.readFileSync(INFERENCE_LOG_FILE, "utf8").split(/\r?\n/);
+      for (const line of lines) {
+        const m = line.match(/^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\].*消耗=([0-9.]+)\s*FLOP/);
+        if (!m) continue;
+        const ts = Date.parse(m[1].replace(" ", "T"));
+        const amt = Number(m[2]);
+        if (!Number.isFinite(amt)) continue;
+        const isLarge = amt >= 3.5;
+        if (isLarge) totalLargeSuccess++;
+        else totalSmallSuccess++;
+        if (Number.isFinite(ts)) inferenceSuccessEvents.push({ ts, isLarge });
+      }
+    }
+  } catch {}
+
+  const get24hSuccessCounts = (nowTs = Date.now()) => {
+    const cutoff = nowTs - 24 * 3600 * 1000;
+    let small = 0;
+    let large = 0;
+    for (const ev of inferenceSuccessEvents) {
+      if (ev.ts >= cutoff) {
+        if (ev.isLarge) large++;
+        else small++;
+      }
+    }
+    return { small, large };
+  };
+
   let renderTimer = null;
   const renderScreen = () => {
     renderTimer = null;
@@ -456,6 +491,7 @@ async function runMaster() {
     }
     const activeIps = totalIps - restingIps;
 
+    const { small: okSmall24h, large: okLarge24h } = get24hSuccessCounts(nowTs);
     const gasStr = networkGasMultiplier === null
       ? `${C.dim}--${C.reset}`
       : networkGasMultiplier <= 1.5
@@ -473,6 +509,7 @@ async function runMaster() {
       `通道锁定: ${lockedCount > 0 ? C.red : C.dim}${lockedCount}${C.reset} | ` +
       `已完成: ${C.green}${doneCount}/${totalWallets}${C.reset} | ` +
       `Voucher: ${C.green}${totalVouchers.toFixed(1)}${C.reset} | ` +
+      `24h成: ${C.green}小${okSmall24h}/大${okLarge24h}${C.reset} | ` +
       `活跃IP: ${C.cyan}${activeIps}/${totalIps}${C.reset}` +
       (restingIps > 0 ? ` ${C.red}(休息${restingIps})${C.reset}` : "") +
       ` | Gas: ${gasStr}` +
@@ -692,6 +729,7 @@ async function runMaster() {
     const wallets = Array.from(walletMap.values()).sort((a, b) => a.idx - b.idx);
     let queued = 0, claiming = 0, funded = 0, inferring = 0, locked = 0, cooling = 0;
     let sumFree = 0, sumVoucher = 0;
+    let largeVoucherWallets = 0, smallVoucherWallets = 0, zeroVoucherWallets = 0;
     for (const w of wallets) {
       if (w.status === "queued") queued++;
       else if (w.status === "claiming") claiming++;
@@ -700,14 +738,21 @@ async function runMaster() {
       else if (w.status === "channel_locked") locked++;
       else if (w.status === "cooling") cooling++;
       sumFree += Number(w.free || 0);
-      sumVoucher += Number(w.voucher || 0);
+      const v = Number(w.voucher || 0);
+      sumVoucher += v;
+      if (v >= 3.5) largeVoucherWallets++;
+      else if (v > 0) smallVoucherWallets++;
+      else zeroVoucherWallets++;
     }
 
+    const { small: okSmall24h, large: okLarge24h } = get24hSuccessCounts();
     const lines = [
       `FLOP 方案B ${SCRIPT_VERSION} · 收益对账单`,
       `导出时间: ${new Date().toLocaleString()}`,
       `汇总: 总钱包 ${totalWallets} | 池内待领 ${queued} | 领水中 ${claiming} | 待推理 ${funded} | 推理中 ${inferring} | 通道锁定 ${locked} | 已完成 ${cooling}`,
       `总可用余额: ${sumFree.toFixed(4)} FLOP | 累计 Agent Voucher: ${sumVoucher.toFixed(1)}`,
+      `24h推理成功: 小额 ${okSmall24h} 笔 / 大额 ${okLarge24h} 笔 | 本次启动成功: 小额 ${sessionSmallSuccess} 笔 / 大额 ${sessionLargeSuccess} 笔 | 历史总成功: 小额 ${totalSmallSuccess} 笔 / 大额 ${totalLargeSuccess} 笔`,
+      `持分钱包分布: 大额号(>=3.5分) ${largeVoucherWallets} 个 | 小额号(0.1~3.4分) ${smallVoucherWallets} 个 | 0分号 ${zeroVoucherWallets} 个`,
       `================================================================================================================`,
       `编号   | 钱包地址                                         | 可用FLOP   | Voucher | 状态         | 最近完成时间`,
       `-------+--------------------------------------------------+------------+---------+--------------+------------------------`,
@@ -958,63 +1003,83 @@ async function runMaster() {
     return flopMeshCache.list;
   }
 
-  async function pickMinerForSpend(spendFlop) {
-    const baseList = spendFlop < 3.5
-      ? ["qwen/qwen3-4b", "qwen/qwen3-1.7b", "qwen/qwen3-8b", "qwen/qwen3-14b"]
-      : ["qwen/qwen3-8b", "qwen/qwen3-4b", "qwen/qwen3-14b", "qwen/qwen3-1.7b"];
-    const prefOrder = ["qwen/qwen3-1.7b", "qwen/qwen3-4b", "qwen/qwen3-8b", "qwen/qwen3-14b"];
-    const queue = [...baseList];
-    const tried = new Set();
+  const offerAvailabilityCache = new Map(); // miner -> { at, ok }
 
+  async function hasLiveFlopMeshOffer(miner) {
+    const t = Date.now();
+    const cached = offerAvailabilityCache.get(miner);
+    if (cached && t - cached.at < 60_000) return cached.ok;
+    let ok = false;
+    try {
+      const resp = await fetch(
+        `${FLOPMESH_INDEXER_URL}/api/session-offers?miner=${encodeURIComponent(miner)}&limit=1`,
+        { signal: AbortSignal.timeout(8_000) }
+      );
+      if (resp.ok) {
+        const json = await resp.json();
+        ok = Array.isArray(json?.data) && json.data.length > 0;
+      }
+    } catch {}
+    offerAvailabilityCache.set(miner, { at: t, ok });
+    return ok;
+  }
+
+  async function pickFromOfficial(spendFlop) {
+    const models = ["qwen/qwen3-4b", "qwen/qwen3-1.7b", "qwen/qwen3-8b", "qwen/qwen3-14b"];
     const queryFlop = spendFlop < 3.5 ? 0.9 : spendFlop;
-    while (queue.length > 0) {
-      const m = queue.shift();
-      if (tried.has(m)) continue;
-      tried.add(m);
-      try {
-        const pick = await (await fetch(`${PICKER_BASE}/pick?model=${encodeURIComponent(m)}&flop=${queryFlop}`, {
-          signal: AbortSignal.timeout(15_000),
-        })).json();
-        if (pick?.miner && pick?.endpoint && pick?.command && !(spendFlop < 3.5 && Number(pick.max_flop) > 0.95)) {
-          if (!isMinerBusy(pick.miner) && (minerLocks.get(pick.miner)?.size || 0) < MAX_MINER_CONCURRENCY) {
-            return {
-              pick: { ...pick, via: "force", source: "", maxConcurrency: MAX_MINER_CONCURRENCY },
-              model: pick.model || m,
-            };
-          }
-        }
-        if (Array.isArray(pick?.models_taking_first_sessions_now)) {
-          const rec = pick.models_taking_first_sessions_now
-            .filter((x) => x && !tried.has(x))
-            .sort((a, b) => {
-              const ia = prefOrder.indexOf(a);
-              const ib = prefOrder.indexOf(b);
-              return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-            });
-          if (rec.length > 0) queue.unshift(...rec);
-        }
-      } catch {}
+    const maxConc = spendFlop < 3.5 ? 1 : MAX_MINER_CONCURRENCY;
+    const results = await Promise.allSettled(
+      models.map(async (m) => {
+        const resp = await fetch(`${PICKER_BASE}/pick?model=${encodeURIComponent(m)}&flop=${queryFlop}`, {
+          signal: AbortSignal.timeout(12_000),
+        });
+        const pick = await resp.json();
+        return { pick, model: pick?.model || m };
+      })
+    );
+    const candidates = [];
+    for (const r of results) {
+      if (r.status !== "fulfilled") continue;
+      const { pick, model } = r.value || {};
+      if (!pick?.miner || !pick?.endpoint || !pick?.command) continue;
+      if (spendFlop < 3.5 && Number(pick.max_flop) > 0.95) continue;
+      if (isMinerBusy(pick.miner)) continue;
+      if ((minerLocks.get(pick.miner)?.size || 0) >= maxConc) continue;
+      candidates.push({ pick, model });
     }
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) =>
+      (Number(a.pick.waiting || 0) - Number(b.pick.waiting || 0)) ||
+      (Number(a.pick.in_progress || 0) - Number(b.pick.in_progress || 0))
+    );
+    const best = candidates[0];
+    return {
+      pick: { ...best.pick, via: "force", source: "", maxConcurrency: maxConc },
+      model: best.model,
+    };
+  }
 
+  function pickFromCustomMiners(spendFlop) {
     const customCandidates = loadCustomMiners()
       .filter((m) => m.minFlop <= spendFlop && !isMinerBusy(m.miner) && (minerLocks.get(m.miner)?.size || 0) < m.maxConcurrency)
       .sort((a, b) => (minerLocks.get(a.miner)?.size || 0) - (minerLocks.get(b.miner)?.size || 0));
-    if (customCandidates.length > 0) {
-      const m = customCandidates[0];
-      return {
-        pick: {
-          miner: m.miner,
-          endpoint: m.endpoint,
-          model: m.model,
-          rpc: TESTNET.rpc,
-          via: "auto",
-          source: "自定义矿工",
-          maxConcurrency: m.maxConcurrency,
-        },
+    if (customCandidates.length === 0) return null;
+    const m = customCandidates[0];
+    return {
+      pick: {
+        miner: m.miner,
+        endpoint: m.endpoint,
         model: m.model,
-      };
-    }
+        rpc: TESTNET.rpc,
+        via: "auto",
+        source: "自定义矿工",
+        maxConcurrency: m.maxConcurrency,
+      },
+      model: m.model,
+    };
+  }
 
+  async function pickFromFlopMesh(spendFlop) {
     const meshList = await fetchFlopMeshMiners();
     const meshCandidates = meshList
       .filter((m) =>
@@ -1033,8 +1098,14 @@ async function runMaster() {
         (Number(a.in_progress || 0) - Number(b.in_progress || 0)) ||
         (Number(a.latencyMs || 9999) - Number(b.latencyMs || 9999))
       );
-    if (meshCandidates.length > 0) {
-      const m = meshCandidates[0];
+    for (const m of meshCandidates.slice(0, 8)) {
+      if (m.offerOnly) {
+        const hasOffer = await hasLiveFlopMeshOffer(m.miner);
+        if (!hasOffer) {
+          minerBusyUntil.set(m.miner, Date.now() + 10 * 60 * 1000);
+          continue;
+        }
+      }
       return {
         pick: {
           miner: m.miner,
@@ -1050,8 +1121,27 @@ async function runMaster() {
         model: m.model,
       };
     }
-
     return null;
+  }
+
+  async function pickMinerForSpend(spendFlop) {
+    if (spendFlop >= 3.5) {
+      return (await pickFromFlopMesh(spendFlop))
+        || pickFromCustomMiners(spendFlop)
+        || (await pickFromOfficial(spendFlop));
+    }
+    if (spendFlop < 0.8) {
+      return pickFromCustomMiners(spendFlop)
+        || (await pickFromFlopMesh(spendFlop))
+        || (await pickFromOfficial(spendFlop));
+    }
+    const official = await pickFromOfficial(spendFlop);
+    if (official && Number(official.pick.in_progress || 0) <= 12) {
+      return official;
+    }
+    return pickFromCustomMiners(spendFlop)
+      || (await pickFromFlopMesh(spendFlop))
+      || official;
   }
 
   async function runInferenceTask(walletIdx) {
@@ -1069,7 +1159,7 @@ async function runMaster() {
       syncWalletMetrics(w, status, true);
 
       if (status.free < MIN_INFER_FLOP) {
-        if (status.reserved >= 0.5 || (status.free > 0.001 && status.vouchers === 0)) {
+        if (status.reserved >= 0.4 || (status.free > 0.001 && status.free < 0.4 && status.vouchers === 0)) {
           w.status = "channel_locked";
           w.readyAt = Date.now() + 25 * 60 * 1000;
         } else {
@@ -1083,11 +1173,14 @@ async function runMaster() {
         return;
       }
 
+      const gasM = Number(networkGasMultiplier || 3.0);
+      const smallReserve = gasM >= 5.0 ? 0.16 : gasM >= 2.5 ? 0.12 : 0.08;
+      const largeReserve = gasM >= 5.0 ? 0.25 : gasM >= 2.5 ? 0.18 : 0.12;
       const spendFlop = status.free >= 3.6
-        ? Math.min(9.8, Math.floor((status.free - 0.2) * 10) / 10)
+        ? Math.min(9.8, Math.floor((status.free - largeReserve) * 10) / 10)
         : status.free >= 0.96
-          ? 0.8
-          : Math.max(0.7, Math.floor((status.free - 0.12) * 100) / 100);
+          ? Math.max(0.75, Math.min(0.88, Math.floor((status.free - smallReserve) * 100) / 100))
+          : Math.max(0.5, Math.floor((status.free - smallReserve) * 100) / 100);
 
       const picked = await pickMinerForSpend(spendFlop);
       if (!picked) {
@@ -1181,14 +1274,24 @@ async function runMaster() {
         };
         savePoolState(poolState);
         masterLog(`${tag}${proxyTag} 完成! 余额: ${finalInfo.free} FLOP | Agent Voucher: ${finalInfo.vouchers}`, true);
+        const isLargeSuccess = spendFlop >= 3.5;
+        inferenceSuccessEvents.push({ ts: Date.now(), isLarge: isLargeSuccess });
+        if (isLargeSuccess) {
+          totalLargeSuccess++;
+          sessionLargeSuccess++;
+        } else {
+          totalSmallSuccess++;
+          sessionSmallSuccess++;
+        }
         appendEventLog(
           INFERENCE_LOG_FILE,
           `[号#${w.idx}]${proxyTag || "[直连]"}${srcTag} 地址=${w.address} | 消耗=${spendFlop} FLOP | 矿工=${pick.miner} | channelId=${res.channelId} | 余额=${finalInfo.free} FLOP | Voucher=${finalInfo.vouchers}`
         );
+        scheduleRender();
       } catch (err) {
         const errText = formatErr(err);
-        if (/503|"busy"|congested|acknowledgement timed out|no live signed offer|no active calibration/i.test(errText)) {
-          minerBusyUntil.set(pick.miner, Date.now() + 5 * 60 * 1000);
+        if (/402|502|503|504|"busy"|congested|acknowledgement timed out|no live signed offer|no active calibration|SSL|UNEXPECTED_EOF|fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND/i.test(errText)) {
+          minerBusyUntil.set(pick.miner, Date.now() + 10 * 60 * 1000);
         }
         masterLog(`${tag}${proxyTag}${srcTag} 推理失败: ${errText}，复查余额...`, true);
         if (api) await api.disconnect().catch(() => {});
@@ -1198,7 +1301,7 @@ async function runMaster() {
         if (latest.free >= MIN_INFER_FLOP) {
           w.status = "funded";
           inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 3 * 60 * 1000 });
-        } else if (latest.reserved >= 0.5 || (latest.free > 0.001 && latest.vouchers === 0)) {
+        } else if (latest.reserved >= 0.4 || (latest.free > 0.001 && latest.free < 0.4 && latest.vouchers === 0)) {
           w.status = "channel_locked";
           w.readyAt = Date.now() + 25 * 60 * 1000;
         } else {
