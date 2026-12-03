@@ -16,8 +16,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v3.3";
-const SCRIPT_CHANGELOG = "链上RPC批量直查Voucher零限流 + 水龙头精细化Nonce处理 + Qwen3 /no_think提速 + 通道超时缩至500s + Gas显示对应手续费币数";
+const SCRIPT_VERSION = "v3.4";
+const SCRIPT_CHANGELOG = "默认开启代理推理防女巫 + 80条多主题随机Prompt池(大/小额各40条)";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -43,6 +43,97 @@ const BASE_CHANNEL_FEE_FLOP = 0.025;
 const MAX_MINER_CONCURRENCY = 3;
 const MAX_TOTAL_INFERENCES = 6;
 const MIN_INFER_FLOP = 0.60;
+
+const LARGE_PROMPTS = [
+  "Provide a detailed, well-structured explanation of how TCP congestion control algorithms like CUBIC and BBR adapt to packet loss and latency. /no_think",
+  "Explain the step-by-step biochemical process of photosynthesis, covering both the light-dependent reactions and the Calvin cycle. /no_think",
+  "Describe how B-tree and LSM-tree storage engines work in modern databases, comparing their read, write, and compaction trade-offs. /no_think",
+  "Outline the engineering principles behind Roman aqueducts, including gradient control, inverted siphons, and water distribution systems. /no_think",
+  "Explain how lithium-ion batteries store and release energy, and detail the primary chemical mechanisms that cause capacity degradation over time. /no_think",
+  "Break down the mechanics of the bullwhip effect in global supply chains and describe practical strategies companies use to dampen demand amplification. /no_think",
+  "Provide a technical overview of HTTP/3 and the QUIC transport protocol, focusing on connection migration, multiplexed streams, and zero-RTT handshakes. /no_think",
+  "Explain how CRISPR-Cas9 gene editing locates target DNA sequences, induces double-strand breaks, and relies on cellular repair pathways. /no_think",
+  "Describe the stages of human sleep architecture, the role of circadian rhythms, and how REM and slow-wave sleep support memory consolidation. /no_think",
+  "Walk through how zero-knowledge succinct non-interactive arguments of knowledge (zk-SNARKs) enable verifiable computation without revealing private inputs. /no_think",
+  "Explain the physics of ocean thermohaline circulation and how shifts in salinity and temperature influence regional climate patterns. /no_think",
+  "Discuss the acoustic engineering principles used in concert hall design, including reverberation time, sound diffusion, and early lateral reflections. /no_think",
+  "Detail the major stages of an optimizing compiler pipeline, from lexical analysis and intermediate representation to register allocation. /no_think",
+  "Explain the causes of urban heat islands and compare mitigation approaches such as reflective roofs, urban forestry, and permeable pavements. /no_think",
+  "Describe the chemical transformations that occur during coffee roasting, including Maillard reactions, caramelization, and Strecker degradation. /no_think",
+  "Analyze how cognitive biases such as anchoring, loss aversion, and availability heuristic influence everyday financial decision-making. /no_think",
+  "Explain the fundamentals of satellite orbital mechanics, comparing low Earth orbit, medium Earth orbit, and geostationary transfer maneuvers. /no_think",
+  "Describe how the human adaptive immune system distinguishes self from non-self using T cells, B cells, antibodies, and immunological memory. /no_think",
+  "Explain how reverse osmosis desalination plants remove dissolved salts from seawater, including energy recovery devices and membrane fouling control. /no_think",
+  "Detail how modern CPU memory hierarchies use L1, L2, and L3 caches, cache coherence protocols, and prefetching to hide RAM latency. /no_think",
+  "Explain the mechanisms of plate tectonics, including subduction zones, mid-ocean ridges, and how mantle convection drives continental drift. /no_think",
+  "Describe how central banks use interest rates, open market operations, and reserve requirements to manage inflation and economic stability. /no_think",
+  "Explain the science of sourdough fermentation, highlighting the symbiotic relationship between wild yeasts and lactic acid bacteria. /no_think",
+  "Discuss the aerodynamics of modern wind turbine blades, including lift-to-drag ratios, pitch control, and the Betz limit. /no_think",
+  "Explain how optical fibers transmit high-speed data over long distances using total internal reflection, wavelength-division multiplexing, and erbium amplifiers. /no_think",
+  "Describe how air traffic control organizes airspace sectors, maintains vertical and horizontal separation, and coordinates instrument approaches. /no_think",
+  "Explain the principles of musical counterpoint and voice leading in Baroque composition, including consonance, dissonance, and cadence resolution. /no_think",
+  "Outline the ecological role of periodic low-intensity wildfires in forest ecosystems and how fire suppression alters fuel loads. /no_think",
+  "Explain how mRNA vaccines instruct human cells to produce viral antigens and trigger protective immunity without using live pathogens. /no_think",
+  "Describe how geothermal power plants extract subterranean heat using dry steam, flash steam, and binary cycle designs. /no_think",
+  "Explain the fundamentals of Raft consensus in distributed systems, covering leader election, log replication, and safety guarantees under partitions. /no_think",
+  "Discuss how soil microbiomes cycle nitrogen, phosphorus, and carbon, and why mycorrhizal fungi are vital for plant nutrient uptake. /no_think",
+  "Explain the physics of Doppler radar and how meteorologists interpret radial velocity and reflectivity to detect severe storms. /no_think",
+  "Describe the chemistry of ceramic glazes, including the roles of glass formers, fluxes, stabilizers, and kiln atmosphere on color. /no_think",
+  "Explain how container orchestration platforms schedule workloads, manage service discovery, and perform rolling updates without downtime. /no_think",
+  "Analyze the architectural innovations of Gothic cathedrals, including pointed arches, ribbed vaults, and flying buttresses. /no_think",
+  "Explain how coral polyps and zooxanthellae algae maintain a mutualistic relationship and what physiological stress triggers coral bleaching. /no_think",
+  "Describe the cryptographic building blocks of TLS 1.3, including ephemeral Diffie-Hellman key exchange, AEAD ciphers, and certificate verification. /no_think",
+  "Explain how hydroelectric pumped-storage facilities balance electrical grid demand and compare their efficiency with grid-scale battery storage. /no_think",
+  "Discuss how typographic choices such as x-height, kerning, line length, and contrast affect reading speed and visual comfort across screens and print. /no_think",
+];
+
+const SMALL_PROMPTS = [
+  "Explain how DNS resolution translates a domain name into an IP address in one clear paragraph. /no_think",
+  "Summarize the difference between symmetric and asymmetric encryption in a concise paragraph. /no_think",
+  "Explain why the sky appears blue during the day and reddish at sunset in a clear paragraph. /no_think",
+  "Describe how a relational database index speeds up query lookups in one concise paragraph. /no_think",
+  "Explain the basic principle of compound interest and why compounding frequency matters in a short paragraph. /no_think",
+  "Summarize how a heat pump moves thermal energy to heat or cool a building in one clear paragraph. /no_think",
+  "Explain the difference between HTTP GET and POST requests in a concise paragraph. /no_think",
+  "Describe how vaccine herd immunity protects vulnerable populations in one clear paragraph. /no_think",
+  "Explain what causes ocean tides and why spring tides are stronger than neap tides in a short paragraph. /no_think",
+  "Summarize the role of mitochondria in cellular energy production in one concise paragraph. /no_think",
+  "Explain how garbage collection works in managed programming languages in a clear paragraph. /no_think",
+  "Describe why airplanes generate lift as air flows over curved wings in one short paragraph. /no_think",
+  "Explain the concept of opportunity cost in economics using an everyday example in a concise paragraph. /no_think",
+  "Summarize how public-key digital signatures verify message authenticity in one clear paragraph. /no_think",
+  "Explain why salt lowers the freezing point of water on icy roads in a short paragraph. /no_think",
+  "Describe the difference between RAM and non-volatile SSD storage in one concise paragraph. /no_think",
+  "Explain how greenhouse gases trap heat in Earth's atmosphere in a clear paragraph. /no_think",
+  "Summarize what a content delivery network (CDN) does to reduce website latency in one short paragraph. /no_think",
+  "Explain how yeast causes bread dough to rise during proofing and baking in a concise paragraph. /no_think",
+  "Describe the purpose of unit testing versus integration testing in software development in one clear paragraph. /no_think",
+  "Explain how GPS satellites determine a receiver's position using trilateration in a short paragraph. /no_think",
+  "Summarize the difference between weather and climate in one concise paragraph. /no_think",
+  "Explain how a hash function produces fixed-size digests and why collisions are undesirable in a clear paragraph. /no_think",
+  "Describe how noise-canceling headphones use destructive interference to reduce ambient sound in one short paragraph. /no_think",
+  "Explain the role of chlorophyll in plant leaves and why leaves change color in autumn in a concise paragraph. /no_think",
+  "Summarize how load balancers distribute incoming traffic across multiple backend servers in one clear paragraph. /no_think",
+  "Explain why astronauts experience weightlessness in orbit even though gravity is still strong there in a short paragraph. /no_think",
+  "Describe how pasteurization extends the shelf life of milk without boiling it in one concise paragraph. /no_think",
+  "Explain the difference between concurrency and parallelism in computing in a clear paragraph. /no_think",
+  "Summarize how earthquakes generate primary (P) and secondary (S) seismic waves in one short paragraph. /no_think",
+  "Explain what inflation measures and how a consumer price index tracks it in a concise paragraph. /no_think",
+  "Describe how solar photovoltaic panels convert sunlight directly into electrical current in one clear paragraph. /no_think",
+  "Explain why stainless steel resists rust better than ordinary carbon steel in a short paragraph. /no_think",
+  "Summarize how two-factor authentication improves account security beyond passwords in one concise paragraph. /no_think",
+  "Explain how bees pollinate flowering plants and why pollination supports agriculture in a clear paragraph. /no_think",
+  "Describe how a thermostat uses negative feedback to keep room temperature steady in one short paragraph. /no_think",
+  "Explain the difference between lossless and lossy data compression in a concise paragraph. /no_think",
+  "Summarize how coral reefs protect coastlines from storm surges and erosion in one clear paragraph. /no_think",
+  "Explain how capillary action allows water to travel upward through narrow plant stems in a short paragraph. /no_think",
+  "Describe the role of a reverse proxy in modern web infrastructure in one concise paragraph. /no_think",
+];
+
+function pickRandomPrompt(isLarge) {
+  const pool = isLarge ? LARGE_PROMPTS : SMALL_PROMPTS;
+  return pool[Math.floor(Math.random() * pool.length)];
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => new Date().toLocaleTimeString();
@@ -553,7 +644,7 @@ async function runMaster() {
   const maxClaimConcurrency = totalIps >= 500 ? 25 : totalIps >= 100 ? 20 : Math.max(1, totalIps);
   const claimGate = createSemaphore(maxClaimConcurrency);
 
-  let inferViaProxy = process.env.INFER_VIA_PROXY === "1";
+  let inferViaProxy = process.env.INFER_VIA_PROXY !== "0";
   const busyInferIps = new Set();
 
   const startedAt = Date.now();
@@ -1549,9 +1640,7 @@ async function runMaster() {
       }
 
       const maxTokens = spendFlop >= 3.5 ? 512 : 128;
-      const prompt = spendFlop >= 3.5
-        ? "Provide a detailed, well-structured technical explanation of Proof of Useful Inference on FLOP Network, including how compute channels, escrow, verification, and settlement work step by step. /no_think"
-        : "Explain how Proof of Useful Inference, compute channels, and settlement work on FLOP Network in a clear paragraph. /no_think";
+      const prompt = pickRandomPrompt(spendFlop >= 3.5);
 
       const srcTag = pick.source ? `[${pick.source}]` : "";
       masterLog(`${tag}${proxyTag}${srcTag} 选中矿工 ${pick.miner} (${model}, ${spendFlop} FLOP, ${maxTokens}t)，发起推理并结算...`, true);
@@ -2308,7 +2397,7 @@ async function runInferWorker() {
       miner: payload.miner,
       endpoint: payload.endpoint,
       model: payload.model,
-      prompt: payload.prompt || "Explain how Proof of Useful Inference, compute channels, and settlement work on FLOP Network in a clear paragraph. /no_think",
+      prompt: payload.prompt || pickRandomPrompt(Number(payload.spendFlop) >= 3.5),
       maxFlop: parseFlopToRaw(payload.spendFlop),
       maxTokens: Number(payload.maxTokens) || 128,
       via: payload.via || "force",
