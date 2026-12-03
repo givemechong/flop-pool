@@ -15,7 +15,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v2.6";
+const SCRIPT_VERSION = "v2.7";
+const SCRIPT_CHANGELOG = "按Gas动态精准发0.9首单防白烧Gas + 修复FLOPMesh大单报价冲突 + 24h大小额成功计数与挂机新版提醒";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -25,6 +26,10 @@ const CUSTOM_MINERS_FILE = path.resolve(process.cwd(), "custom_miners.txt");
 const REMOTE_CUSTOM_MINERS_URLS = [
   "https://raw.githubusercontent.com/givemechong/flop-pool/main/custom_miners.txt",
   "https://cdn.jsdelivr.net/gh/givemechong/flop-pool@main/custom_miners.txt",
+];
+const REMOTE_VERSION_URLS = [
+  "https://raw.githubusercontent.com/givemechong/flop-pool/main/version.json",
+  "https://cdn.jsdelivr.net/gh/givemechong/flop-pool@main/version.json",
 ];
 const STATE_FILE = path.resolve(process.cwd(), ".flop-pool-state.json");
 const STATS_FILE = path.resolve(process.cwd(), "stats.txt");
@@ -429,6 +434,10 @@ async function runMaster() {
   let activeInferCount = 0;
   let networkGasMultiplier = null; // number | null
   let gasRefreshing = false;
+  let remoteLatestVersion = "";
+  let remoteLatestNotes = "";
+  let lastNotifiedRemoteVersion = "";
+  let versionChecking = false;
 
   const inferenceSuccessEvents = []; // { ts: number, isLarge: boolean }
   let totalSmallSuccess = 0;
@@ -500,8 +509,11 @@ async function runMaster() {
           ? `${C.yellow}${networkGasMultiplier.toFixed(2)}x(中)${C.reset}`
           : `${C.red}${networkGasMultiplier.toFixed(2)}x(高)${C.reset}`;
 
+    const updateBadge = remoteLatestVersion && remoteLatestVersion !== SCRIPT_VERSION
+      ? ` ${C.yellow}【有新版 ${remoteLatestVersion}，重开自动更新】${C.reset}${C.bold}`
+      : "";
     const tableLines = [];
-    tableLines.push(`${C.bold}==================== [${now()} | 已运行 ${formatUptime(nowTs - startedAt)}] 方案B · 动态钱包池 ${SCRIPT_VERSION} (${totalIps} IP / ${totalWallets} 钱包) ====================${C.reset}`);
+    tableLines.push(`${C.bold}==================== [${now()} | 已运行 ${formatUptime(nowTs - startedAt)}] 方案B · 动态钱包池 ${SCRIPT_VERSION}${updateBadge} (${totalIps} IP / ${totalWallets} 钱包) ====================${C.reset}`);
     tableLines.push(
       `池内待领: ${C.cyan}${walletPool.length}${C.reset} | ` +
       `领水中: ${C.yellow}${claimingCount}${C.reset} | ` +
@@ -704,6 +716,41 @@ async function runMaster() {
       }
     } finally {
       gasRefreshing = false;
+    }
+  }
+
+  async function checkRemoteNewVersion() {
+    if (versionChecking) return;
+    versionChecking = true;
+    try {
+      for (const baseUrl of REMOTE_VERSION_URLS) {
+        try {
+          const sep = baseUrl.includes("?") ? "&" : "?";
+          const resp = await fetch(`${baseUrl}${sep}t=${Date.now()}`, {
+            signal: AbortSignal.timeout(8_000),
+          });
+          if (!resp.ok) continue;
+          const json = await resp.json();
+          const remoteVer = typeof json?.version === "string" ? json.version.trim() : "";
+          if (!remoteVer) continue;
+          if (remoteVer !== SCRIPT_VERSION) {
+            remoteLatestVersion = remoteVer;
+            remoteLatestNotes = String(json?.notes || "").trim();
+            if (lastNotifiedRemoteVersion !== remoteVer) {
+              lastNotifiedRemoteVersion = remoteVer;
+              const notePart = remoteLatestNotes ? `（${remoteLatestNotes}）` : "";
+              pushLog(`${C.cyan}[${now()}] [新版本] 发现新版 ${remoteVer}${notePart}，请关闭窗口重新打开即可自动更新！${C.reset}`, "启动方案B");
+            }
+            scheduleRender();
+          } else {
+            remoteLatestVersion = "";
+            scheduleRender();
+          }
+          return;
+        } catch {}
+      }
+    } finally {
+      versionChecking = false;
     }
   }
 
@@ -1003,25 +1050,32 @@ async function runMaster() {
     return flopMeshCache.list;
   }
 
-  const offerAvailabilityCache = new Map(); // miner -> { at, ok }
+  const offerAvailabilityCache = new Map(); // miner -> { at, minEscrows }
 
-  async function hasLiveFlopMeshOffer(miner) {
+  async function hasLiveFlopMeshOffer(miner, spendFlop) {
     const t = Date.now();
     const cached = offerAvailabilityCache.get(miner);
-    if (cached && t - cached.at < 60_000) return cached.ok;
-    let ok = false;
+    if (cached && t - cached.at < 60_000) {
+      return cached.minEscrows.some((v) => v <= spendFlop);
+    }
+    const minEscrows = [];
     try {
       const resp = await fetch(
-        `${FLOPMESH_INDEXER_URL}/api/session-offers?miner=${encodeURIComponent(miner)}&limit=1`,
+        `${FLOPMESH_INDEXER_URL}/api/session-offers?miner=${encodeURIComponent(miner)}&limit=5`,
         { signal: AbortSignal.timeout(8_000) }
       );
       if (resp.ok) {
         const json = await resp.json();
-        ok = Array.isArray(json?.data) && json.data.length > 0;
+        for (const row of json?.data || []) {
+          const o = row?.offer;
+          if (!o || o.forward) continue;
+          const esc = Number(o.minEscrow) / 1e18;
+          if (Number.isFinite(esc) && esc > 0) minEscrows.push(esc);
+        }
       }
     } catch {}
-    offerAvailabilityCache.set(miner, { at: t, ok });
-    return ok;
+    offerAvailabilityCache.set(miner, { at: t, minEscrows });
+    return minEscrows.some((v) => v <= spendFlop);
   }
 
   async function pickFromOfficial(spendFlop) {
@@ -1092,15 +1146,16 @@ async function runMaster() {
         Number(m.minEscrowFlop) > 0 &&
         Number(m.minEscrowFlop) <= spendFlop &&
         !isMinerBusy(m.miner) &&
-        (minerLocks.get(m.miner)?.size || 0) < MAX_MINER_CONCURRENCY
+        (minerLocks.get(m.miner)?.size || 0) < (m.offerOnly ? 1 : MAX_MINER_CONCURRENCY)
       )
       .sort((a, b) =>
+        ((a.offerOnly ? 1 : 0) - (b.offerOnly ? 1 : 0)) ||
         (Number(a.in_progress || 0) - Number(b.in_progress || 0)) ||
         (Number(a.latencyMs || 9999) - Number(b.latencyMs || 9999))
       );
     for (const m of meshCandidates.slice(0, 8)) {
       if (m.offerOnly) {
-        const hasOffer = await hasLiveFlopMeshOffer(m.miner);
+        const hasOffer = await hasLiveFlopMeshOffer(m.miner, spendFlop);
         if (!hasOffer) {
           minerBusyUntil.set(m.miner, Date.now() + 10 * 60 * 1000);
           continue;
@@ -1115,8 +1170,7 @@ async function runMaster() {
           indexerUrl: FLOPMESH_INDEXER_URL,
           via: m.offerOnly ? "offer" : "auto",
           source: "FLOPMesh",
-          maxConcurrency: MAX_MINER_CONCURRENCY,
-          maxDurationSeconds: Number(m.maxDurationSeconds) > 0 ? Number(m.maxDurationSeconds) : undefined,
+          maxConcurrency: m.offerOnly ? 1 : MAX_MINER_CONCURRENCY,
         },
         model: m.model,
       };
@@ -1124,24 +1178,24 @@ async function runMaster() {
     return null;
   }
 
-  async function pickMinerForSpend(spendFlop) {
+  async function pickMinerForSpend(spendFlop, allowOfficialStarter = true) {
     if (spendFlop >= 3.5) {
       return (await pickFromFlopMesh(spendFlop))
         || pickFromCustomMiners(spendFlop)
         || (await pickFromOfficial(spendFlop));
     }
-    if (spendFlop < 0.8) {
+    if (allowOfficialStarter) {
+      const official = await pickFromOfficial(0.9);
+      if (official) official.pick.overrideSpendFlop = 0.9;
+      if (official && Number(official.pick.in_progress || 0) <= 12) {
+        return official;
+      }
       return pickFromCustomMiners(spendFlop)
         || (await pickFromFlopMesh(spendFlop))
-        || (await pickFromOfficial(spendFlop));
-    }
-    const official = await pickFromOfficial(spendFlop);
-    if (official && Number(official.pick.in_progress || 0) <= 12) {
-      return official;
+        || official;
     }
     return pickFromCustomMiners(spendFlop)
-      || (await pickFromFlopMesh(spendFlop))
-      || official;
+      || (await pickFromFlopMesh(spendFlop));
   }
 
   async function runInferenceTask(walletIdx) {
@@ -1174,22 +1228,22 @@ async function runMaster() {
       }
 
       const gasM = Number(networkGasMultiplier || 3.0);
-      const smallReserve = gasM >= 5.0 ? 0.16 : gasM >= 2.5 ? 0.12 : 0.08;
+      const smallReserve = gasM >= 5.0 ? 0.16 : gasM >= 2.5 ? 0.10 : 0.08;
       const largeReserve = gasM >= 5.0 ? 0.25 : gasM >= 2.5 ? 0.18 : 0.12;
-      const spendFlop = status.free >= 3.6
+      const canHitOfficialStarter = status.free < 3.6 && status.free >= Number((0.9 + smallReserve).toFixed(4));
+      const baseSpendFlop = status.free >= 3.6
         ? Math.min(9.8, Math.floor((status.free - largeReserve) * 10) / 10)
-        : status.free >= 0.96
-          ? Math.max(0.75, Math.min(0.88, Math.floor((status.free - smallReserve) * 100) / 100))
-          : Math.max(0.5, Math.floor((status.free - smallReserve) * 100) / 100);
+        : Math.max(0.5, Math.min(0.9, Math.floor((status.free - smallReserve) * 100) / 100));
 
-      const picked = await pickMinerForSpend(spendFlop);
+      const picked = await pickMinerForSpend(baseSpendFlop, canHitOfficialStarter);
       if (!picked) {
         w.status = "funded";
         inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 5 * 60 * 1000 });
-        masterLog(`${tag} 暂无可用 ${spendFlop} FLOP 矿工名额，5m 后复查`);
+        masterLog(`${tag} 暂无可用 ${baseSpendFlop} FLOP 矿工名额${!canHitOfficialStarter && status.free < 3.6 ? ` (当前Gas ${gasM.toFixed(1)}x，暂不强冲0.9官方单)` : ""}，5m 后复查`);
         return;
       }
       const { pick, model } = picked;
+      const spendFlop = pick.overrideSpendFlop || baseSpendFlop;
 
       const proxyState = inferViaProxy ? pickProxyForInference() : null;
       if (inferViaProxy && !proxyState) {
@@ -1566,10 +1620,13 @@ async function runMaster() {
   setInterval(() => refreshRemoteCustomMiners().catch(() => {}), 5 * 60 * 1000);
   refreshNetworkGas().catch(() => {});
   setInterval(() => refreshNetworkGas().catch(() => {}), 60_000);
+  setTimeout(() => checkRemoteNewVersion().catch(() => {}), 15_000);
+  setInterval(() => checkRemoteNewVersion().catch(() => {}), 15 * 60 * 1000);
   setTimeout(() => rescueLockedChannels().catch(() => {}), 45_000);
   setInterval(() => rescueLockedChannels().catch(() => {}), 10 * 60 * 1000);
 
   pushLog(`${C.cyan}[${now()}] 启动方案B · 动态钱包池 ${SCRIPT_VERSION} | IP数: ${totalIps} | 钱包池: ${walletPool.length} (总${totalWallets})${C.reset}`, "启动方案B");
+  pushLog(`${C.cyan}[${now()}] [${SCRIPT_VERSION}更新] ${SCRIPT_CHANGELOG}${C.reset}`, "启动方案B");
   renderScreen();
 
   for (let i = 0; i < totalIps; i++) {

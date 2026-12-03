@@ -1,11 +1,11 @@
 {
-  "version": "v2.6",
-  "updatedAt": "2026-12-03T09:40:00+08:00",
-  "notes": "顶部新增 24h 小额/大额成功推理计数 (重启不丢) + stats.txt 详尽成功笔数与持分分布汇总",
+  "version": "v2.7",
+  "updatedAt": "2026-12-03T10:03:00+08:00",
+  "notes": "按Gas动态精准发0.9首单防白烧Gas + 修复FLOPMesh大单报价冲突 + 启动自动展示更新日志",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "8b359527b9d2a919c05a0e992ee6a486e1b2e047e5daa6eddc1aecf663c2a34e",
-      "bytes": 76453
+      "sha256": "f8e6187eaf0b0653f253efb4f93c925fa9069cffdb2092d9be34a006462677f0",
+      "bytes": 79305
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
