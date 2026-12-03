@@ -16,8 +16,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v3.2";
-const SCRIPT_CHANGELOG = "全新未领水钱包跳过RPC查余额直奔领水 + 公共RPC超时不再误罚健康IP休息10分钟";
+const SCRIPT_VERSION = "v3.3";
+const SCRIPT_CHANGELOG = "链上RPC批量直查Voucher零限流 + 水龙头精细化Nonce处理 + Qwen3 /no_think提速 + 通道超时缩至500s + Gas显示对应手续费币数";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -38,6 +38,8 @@ const FAUCET_LOG_FILE = path.resolve(process.cwd(), "faucet.log");
 const INFERENCE_LOG_FILE = path.resolve(process.cwd(), "inference.log");
 const REFUND_LOG_FILE = path.resolve(process.cwd(), "refund.log");
 const ONE_FLOP = 10n ** 18n;
+const AGENT_VOUCHER_ASSET_ID = "0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee";
+const BASE_CHANNEL_FEE_FLOP = 0.025;
 const MAX_MINER_CONCURRENCY = 3;
 const MAX_TOTAL_INFERENCES = 6;
 const MIN_INFER_FLOP = 0.60;
@@ -99,6 +101,30 @@ function formatRawFlop(raw) {
   const whole = raw / ONE_FLOP;
   const frac = (raw % ONE_FLOP).toString().padStart(18, "0").replace(/0+$/, "");
   return frac ? `${whole}.${frac}` : `${whole}`;
+}
+
+function parseVoucherOption(opt) {
+  if (!opt || opt.isNone || opt.isEmpty) return 0;
+  try {
+    const inner = opt.unwrap ? opt.unwrap() : opt;
+    const json = inner.toJSON ? inner.toJSON() : inner;
+    const bal = json?.balance ?? inner?.balance?.toString?.();
+    if (bal === undefined || bal === null) return 0;
+    return Number(formatRawFlop(BigInt(String(bal))));
+  } catch {
+    return 0;
+  }
+}
+
+function estimateChannelFeeFlop(multiplier) {
+  const m = Number(multiplier);
+  if (!Number.isFinite(m) || m <= 0) return 0;
+  return m * BASE_CHANNEL_FEE_FLOP;
+}
+
+function formatEstimatedFee(multiplier) {
+  const fee = estimateChannelFeeFlop(multiplier);
+  return fee < 0.1 ? fee.toFixed(3) : fee.toFixed(2);
 }
 
 function parseProxyLine(raw) {
@@ -353,16 +379,20 @@ async function getOnChainFreeFlop(address) {
     const queryPromise = (async () => {
       const hash = await api.rpc.chain.getFinalizedHead();
       const at = await api.at(hash);
-      return await at.query.system.account(address);
+      const [acct, voucherOpt] = await Promise.all([
+        at.query.system.account(address),
+        at.query.assets?.account ? at.query.assets.account(AGENT_VOUCHER_ASSET_ID, address).catch(() => null) : null,
+      ]);
+      return { acct, voucherOpt };
     })();
     const timeoutPromise = new Promise((_, reject) => {
       qTimer = setTimeout(() => reject(new Error("RPC查余额超时(45s)")), 45_000);
     });
-    const acct = await Promise.race([queryPromise, timeoutPromise]);
+    const { acct, voucherOpt } = await Promise.race([queryPromise, timeoutPromise]);
     return {
       free: Number(formatRawFlop(BigInt(acct.data.free.toString()))),
       reserved: Number(formatRawFlop(BigInt(acct.data.reserved.toString()))),
-      vouchers: null,
+      vouchers: voucherOpt ? parseVoucherOption(voucherOpt) : null,
     };
   } catch (err) {
     if (IS_MASTER_PROCESS) await resetSharedReadApi(api);
@@ -633,13 +663,14 @@ async function runMaster() {
     const activeIps = totalIps - restingIps;
 
     const { small: okSmall24h, large: okLarge24h } = get24hSuccessCounts(nowTs);
+    const feeStr = networkGasMultiplier === null ? "" : formatEstimatedFee(networkGasMultiplier);
     const gasStr = networkGasMultiplier === null
       ? `${C.dim}--${C.reset}`
       : networkGasMultiplier <= 1.5
-        ? `${C.green}${networkGasMultiplier.toFixed(2)}x(低)${C.reset}`
+        ? `${C.green}${networkGasMultiplier.toFixed(2)}x(低≈${feeStr}币)${C.reset}`
         : networkGasMultiplier <= 3.5
-          ? `${C.yellow}${networkGasMultiplier.toFixed(2)}x(中)${C.reset}`
-          : `${C.red}${networkGasMultiplier.toFixed(2)}x(高)${C.reset}`;
+          ? `${C.yellow}${networkGasMultiplier.toFixed(2)}x(中≈${feeStr}币)${C.reset}`
+          : `${C.red}${networkGasMultiplier.toFixed(2)}x(高≈${feeStr}币)${C.reset}`;
 
     const memMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
     const urgencyMeta = getUrgencyMeta(remoteLatestUrgency);
@@ -1350,7 +1381,7 @@ async function runMaster() {
     );
     const best = candidates[0];
     return {
-      pick: { ...best.pick, via: "force", source: "", maxConcurrency: maxConc },
+      pick: { ...best.pick, via: "force", source: "", maxConcurrency: maxConc, maxDurationSeconds: 500 },
       model: best.model,
     };
   }
@@ -1457,7 +1488,7 @@ async function runMaster() {
       if (status.free < MIN_INFER_FLOP) {
         if (status.reserved >= 0.4 || (status.free > 0.001 && status.free < 0.4 && status.vouchers === 0)) {
           w.status = "channel_locked";
-          w.readyAt = Date.now() + 25 * 60 * 1000;
+          w.readyAt = Date.now() + 12 * 60 * 1000;
         } else {
           const nextRunAt = Date.now() + (24 * 3600 + 300) * 1000;
           w.status = "cooling";
@@ -1470,8 +1501,11 @@ async function runMaster() {
       }
 
       const gasM = Number(networkGasMultiplier || 3.0);
-      const smallReserve = gasM >= 5.0 ? 0.16 : gasM >= 2.5 ? 0.10 : 0.08;
-      const largeReserve = gasM >= 5.0 ? 0.25 : gasM >= 2.5 ? 0.18 : 0.12;
+      const estFee = estimateChannelFeeFlop(gasM);
+      const baseSmallReserve = gasM >= 5.0 ? 0.16 : gasM >= 2.5 ? 0.10 : 0.08;
+      const baseLargeReserve = gasM >= 5.0 ? 0.25 : gasM >= 2.5 ? 0.18 : 0.12;
+      const smallReserve = Math.min(0.35, Math.max(baseSmallReserve, Number((estFee * 1.25).toFixed(3))));
+      const largeReserve = Math.max(baseLargeReserve, Number((estFee * 1.6).toFixed(3)));
       const canHitOfficialStarter = status.free < 3.6 && status.free >= Number((0.9 + smallReserve).toFixed(4));
       const baseSpendFlop = status.free >= 3.6
         ? Math.min(9.8, Math.floor((status.free - largeReserve) * 10) / 10)
@@ -1516,8 +1550,8 @@ async function runMaster() {
 
       const maxTokens = spendFlop >= 3.5 ? 512 : 128;
       const prompt = spendFlop >= 3.5
-        ? "Provide a detailed, well-structured technical explanation of Proof of Useful Inference on FLOP Network, including how compute channels, escrow, verification, and settlement work step by step."
-        : "Explain how Proof of Useful Inference, compute channels, and settlement work on FLOP Network in a clear paragraph.";
+        ? "Provide a detailed, well-structured technical explanation of Proof of Useful Inference on FLOP Network, including how compute channels, escrow, verification, and settlement work step by step. /no_think"
+        : "Explain how Proof of Useful Inference, compute channels, and settlement work on FLOP Network in a clear paragraph. /no_think";
 
       const srcTag = pick.source ? `[${pick.source}]` : "";
       masterLog(`${tag}${proxyTag}${srcTag} 选中矿工 ${pick.miner} (${model}, ${spendFlop} FLOP, ${maxTokens}t)，发起推理并结算...`, true);
@@ -1599,7 +1633,7 @@ async function runMaster() {
           inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 3 * 60 * 1000 });
         } else if (latest.reserved >= 0.4 || (latest.free > 0.001 && latest.free < 0.4 && latest.vouchers === 0)) {
           w.status = "channel_locked";
-          w.readyAt = Date.now() + 25 * 60 * 1000;
+          w.readyAt = Date.now() + 12 * 60 * 1000;
         } else {
           const nextRunAt = Date.now() + (24 * 3600 + 300) * 1000;
           w.status = "cooling";
@@ -1628,20 +1662,32 @@ async function runMaster() {
     voucherSyncRunning = true;
     const wallets = Array.from(walletMap.values());
     try {
-      // 第一步：直接从链上 RPC 分批(每200个)拉取全部钱包实时可用余额与锁定余额（零限流）
+      // 第一步：直接从链上 RPC 分批(每200个)拉取全部钱包实时可用余额、锁定余额与 Agent Voucher（零限流）
       let api = null;
+      let rpcVoucherSynced = false;
       try {
         api = await connectRpcWithTimeout(45_000);
+        const canBatchVoucher = Boolean(api.query.assets?.account?.multi);
+        let allVoucherChunksOk = canBatchVoucher;
         for (let offset = 0; offset < wallets.length; offset += 200) {
           const chunk = wallets.slice(offset, offset + 200);
-          const accts = await api.query.system.account.multi(chunk.map((w) => w.address));
+          const [accts, voucherOpts] = await Promise.all([
+            api.query.system.account.multi(chunk.map((w) => w.address)),
+            canBatchVoucher
+              ? api.query.assets.account.multi(chunk.map((w) => [AGENT_VOUCHER_ASSET_ID, w.address])).catch(() => {
+                  allVoucherChunksOk = false;
+                  return null;
+                })
+              : null,
+          ]);
           for (let i = 0; i < chunk.length; i++) {
             const w = chunk[i];
             const acct = accts[i];
             if (!acct?.data) continue;
             const free = Number(formatRawFlop(BigInt(acct.data.free.toString())));
             const reserved = Number(formatRawFlop(BigInt(acct.data.reserved.toString())));
-            syncWalletMetrics(w, { free, reserved }, false);
+            const vouchers = voucherOpts ? parseVoucherOption(voucherOpts[i]) : null;
+            syncWalletMetrics(w, { free, reserved, ...(vouchers !== null ? { vouchers } : {}) }, false);
             if (w.free >= MIN_INFER_FLOP && w.status !== "inferring" && w.status !== "funded" && w.status !== "claiming") {
               const pIdx = walletPool.indexOf(w.idx);
               if (pIdx !== -1) walletPool.splice(pIdx, 1);
@@ -1654,13 +1700,16 @@ async function runMaster() {
           }
           if (offset + 200 < wallets.length) await sleep(100);
         }
+        rpcVoucherSynced = allVoucherChunksOk;
         savePoolState(poolState);
         scheduleRender();
       } catch {} finally {
         if (api) await api.disconnect().catch(() => {});
       }
 
-      // 第二步：低频串行核对非零钱包的 Agent Voucher，遇 429 自动退避重试
+      if (rpcVoucherSynced) return;
+
+      // 第二步（仅在链上批量查 Voucher 失败时兜底）：低频串行核对非零钱包的 Agent Voucher，遇 429 自动退避重试
       let updated = 0;
       for (const w of wallets) {
         const shouldCheckVoucher =
@@ -1932,8 +1981,23 @@ async function runMaster() {
     async function claimOnceForWallet(w, initNonce) {
       const maxPending = 100;
       let consecutiveErrors = 0;
+      let nonceRetries = 0;
       let nonce = initNonce;
       const tag = `[号#${w.idx}]`;
+      const persistNonce = (nextNonce) => {
+        nonce = String(nextNonce);
+        poolState[w.address] = { ...(poolState[w.address] || {}), nonce };
+        savePoolState(poolState);
+      };
+      const bumpNonce = () => {
+        const cur = BigInt(/^\d+$/.test(String(nonce || "")) ? nonce : Date.now());
+        persistNonce(cur + 1n);
+      };
+      const freshNonce = () => {
+        const cur = BigInt(/^\d+$/.test(String(nonce || "")) ? nonce : 0);
+        const nowBi = BigInt(Date.now());
+        persistNonce(nowBi > cur ? nowBi : cur + 1n);
+      };
 
       while (true) {
         let step;
@@ -2017,12 +2081,40 @@ async function runMaster() {
           continue;
         }
         if (res.outcome === "refused") {
-          if (res.reason === "agent_spend_missing") {
+          const reasonStr = String(res.reason || res.error || "").toLowerCase();
+          if (reasonStr.includes("agent_spend_missing")) {
             return { outcome: "wallet_cooldown", nextRunAt: Date.now() + 25 * 60 * 1000, reason: res.reason };
+          }
+          if (reasonStr.includes("signing_held") || reasonStr.includes("indexer_unavailable")) {
+            wState.ipStatus = "水龙头暂停/同步";
+            workerLog(prefix, `[${now()}] ${tag} 水龙头状态 ${res.reason}，保留 nonce，30s 后重试...`);
+            await sleep(30_000);
+            continue;
+          }
+          if (reasonStr.includes("faucet_busy") && nonceRetries < 3) {
+            nonceRetries++;
+            bumpNonce();
+            wState.ipStatus = "Nonce+1重试";
+            workerLog(prefix, `[${now()}] ${tag} faucet_busy，nonce+1 (${nonceRetries}/3)，20s 后重试...`);
+            await sleep(20_000);
+            continue;
+          }
+          if (
+            (reasonStr.includes("nonce_reused") ||
+              reasonStr.includes("transfer_failed") ||
+              reasonStr.includes("transfer_preparation_failed")) &&
+            nonceRetries < 3
+          ) {
+            nonceRetries++;
+            freshNonce();
+            wState.ipStatus = "换新Nonce重试";
+            workerLog(prefix, `[${now()}] ${tag} ${res.reason}，更换新 nonce (${nonceRetries}/3)，15s 后重试...`);
+            await sleep(15_000);
+            continue;
           }
           if (res.nextEligibleAt) {
             const nextTs = Date.parse(res.nextEligibleAt) + 60_000;
-            if (String(res.reason || "").toLowerCase().includes("ip")) {
+            if (reasonStr.includes("ip")) {
               return { outcome: "ip_error", reason: "IP24h上限", restMs: Math.max(300_000, nextTs - Date.now()) };
             }
             return { outcome: "wallet_cooldown", nextRunAt: nextTs, reason: res.reason || "冷却中" };
@@ -2216,7 +2308,7 @@ async function runInferWorker() {
       miner: payload.miner,
       endpoint: payload.endpoint,
       model: payload.model,
-      prompt: payload.prompt || "Explain how Proof of Useful Inference, compute channels, and settlement work on FLOP Network in a clear paragraph.",
+      prompt: payload.prompt || "Explain how Proof of Useful Inference, compute channels, and settlement work on FLOP Network in a clear paragraph. /no_think",
       maxFlop: parseFlopToRaw(payload.spendFlop),
       maxTokens: Number(payload.maxTokens) || 128,
       via: payload.via || "force",

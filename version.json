@@ -1,12 +1,12 @@
 {
-  "version": "v3.2",
+  "version": "v3.3",
   "urgency": "recommended",
-  "updatedAt": "2026-12-04T00:00:00+08:00",
-  "notes": "[建议更新/抽空重开] 全新未领水钱包跳过RPC查余额直奔领水 + 公共RPC超时不再误罚健康IP休息10分钟",
+  "updatedAt": "2026-12-04T02:38:00+08:00",
+  "notes": "[建议更新/抽空重开] 链上RPC批量直查Voucher零限流 + 水龙头精细化Nonce处理 + Qwen3 /no_think提速 + 通道超时缩至500s + Gas显示对应手续费币数",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "b34a9e66058ef35167e0a9d8b5ddc98eeda66f493560dd5b86a6fd5290afe3b7",
-      "bytes": 87460
+      "sha256": "a34d45fe767dcb726a2b6661ccae2822536da98cf586e50e034654340f038764",
+      "bytes": 91711
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
