@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { ProxyAgent, setGlobalDispatcher } from "undici";
+import { Dispatcher, ProxyAgent, setGlobalDispatcher, getGlobalDispatcher } from "undici";
 import { ApiPromise, WsProvider } from "@polkadot/api";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady, mnemonicGenerate } from "@polkadot/util-crypto";
@@ -15,8 +16,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v2.11";
-const SCRIPT_CHANGELOG = "查余额RPC超时放宽至45s + 主控复用单条只读RPC防拥堵限流 + 屏蔽无害WS堆栈噪点";
+const SCRIPT_VERSION = "v3.0";
+const SCRIPT_CHANGELOG = "单进程低内存架构(10~2000+IP仅1个进程/200号20GB→300MB) + Fail-Closed防串IP + 千号大户汇总看板";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -60,8 +61,33 @@ function loadPoolState() {
   try { return JSON.parse(fs.readFileSync(STATE_FILE, "utf8")); } catch { return {}; }
 }
 
-function savePoolState(state) {
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), "utf8");
+let pendingPoolState = null;
+let savePoolStateTimer = null;
+
+function flushPoolStateSync() {
+  if (savePoolStateTimer) {
+    clearTimeout(savePoolStateTimer);
+    savePoolStateTimer = null;
+  }
+  if (!pendingPoolState) return;
+  const snapshot = pendingPoolState;
+  pendingPoolState = null;
+  try {
+    const tmp = `${STATE_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), "utf8");
+    fs.renameSync(tmp, STATE_FILE);
+  } catch {}
+}
+
+function savePoolState(state, immediate = false) {
+  pendingPoolState = state;
+  if (immediate) {
+    flushPoolStateSync();
+    return;
+  }
+  if (!savePoolStateTimer) {
+    savePoolStateTimer = setTimeout(flushPoolStateSync, 2_000);
+  }
 }
 
 function parseFlopToRaw(val) {
@@ -88,6 +114,57 @@ function parseProxyLine(raw) {
     return `http://${parts[0]}:${parts[1]}`;
   }
   return null;
+}
+
+const proxyContext = new AsyncLocalStorage(); // { wid, proxyUrl, agent }
+const FAUCET_HOST = (() => {
+  try { return new URL(TESTNET.faucet).hostname.toLowerCase(); } catch { return "faucet.flop.network"; }
+})();
+
+function installProxyRouter() {
+  const directDispatcher = getGlobalDispatcher();
+  class ProxyRoutingDispatcher extends Dispatcher {
+    dispatch(options, handler) {
+      const store = proxyContext.getStore();
+      if (store?.agent) {
+        return store.agent.dispatch(options, handler);
+      }
+      let host = "";
+      try { host = new URL(String(options.origin || "")).hostname.toLowerCase(); } catch {}
+      if (host === FAUCET_HOST || host.endsWith(`.${FAUCET_HOST}`)) {
+        const err = new Error(`[安全拦截] 禁止无代理直连水龙头 (${host})，防止串IP`);
+        if (typeof handler?.onError === "function") {
+          handler.onError(err);
+          return false;
+        }
+        throw err;
+      }
+      return directDispatcher.dispatch(options, handler);
+    }
+    close() { return directDispatcher.close(); }
+    destroy(err) { return directDispatcher.destroy(err); }
+  }
+  setGlobalDispatcher(new ProxyRoutingDispatcher());
+}
+
+function createSemaphore(limit) {
+  let active = 0;
+  const queue = [];
+  const run = async (fn) => {
+    if (active >= limit) {
+      await new Promise((resolve) => queue.push(resolve));
+    }
+    active++;
+    try {
+      return await fn();
+    } finally {
+      active--;
+      if (queue.length > 0) queue.shift()();
+    }
+  };
+  run.getActive = () => active;
+  run.getLimit = () => limit;
+  return run;
 }
 
 const C = {
@@ -297,8 +374,10 @@ async function getOnChainFreeFlop(address) {
   }
 }
 
-// ==================== 主控模式：动态钱包池 + IP 调度 + 统一推理 ====================
+// ==================== 主控模式：单进程异步代理池 + 统一推理 ====================
 async function runMaster() {
+  installProxyRouter();
+
   for (const fn of ["log", "warn", "error"]) {
     const orig = console[fn].bind(console);
     console[fn] = (...args) => {
@@ -350,6 +429,9 @@ async function runMaster() {
   const inferenceQueue = []; // { walletIdx, readyAt }
 
   let wNum = 0;
+  if (mnemonics.length >= 300) {
+    console.log(`正在初始化 ${mnemonics.length} 组钱包密钥，请稍候...`);
+  }
   for (const m of mnemonics) {
     const pair = keyring.addFromUri(m);
     if (addrToIdx.has(pair.address)) continue;
@@ -424,6 +506,7 @@ async function runMaster() {
     workerStates.set(i, {
       wid: i,
       proxyUrl: proxies[i - 1],
+      agent: null,
       exitIp: hostIp,
       currentWalletLabel: "-",
       ipStatus: "启动中",
@@ -432,9 +515,12 @@ async function runMaster() {
       restingUntil: 0,
       restReason: "",
       lastInferAt: 0,
-      child: null,
     });
   }
+
+  const maxTotalInferences = totalIps >= 500 ? 12 : MAX_TOTAL_INFERENCES;
+  const maxClaimConcurrency = totalIps >= 500 ? 40 : totalIps >= 100 ? 30 : Math.max(1, totalIps);
+  const claimGate = createSemaphore(maxClaimConcurrency);
 
   let inferViaProxy = process.env.INFER_VIA_PROXY === "1";
   const busyInferIps = new Set();
@@ -460,10 +546,10 @@ async function runMaster() {
   const isGoodNewsLine = (l) => /领水成功!|选中矿工|推理结算成功!|推理失败:|完成!|启动方案B|超时退款成功!|已导出对账单|推理网络已切换为|扫描完成:/.test(l);
   const pushLog = (coloredLine, rawLine = "") => {
     allLogs.push(coloredLine);
-    if (allLogs.length > 30) allLogs.shift();
+    if (allLogs.length > 80) allLogs.shift();
     if (isGoodNewsLine(rawLine)) {
       goodNewsLogs.push(coloredLine);
-      if (goodNewsLogs.length > 50) goodNewsLogs.shift();
+      if (goodNewsLogs.length > 120) goodNewsLogs.shift();
     }
   };
 
@@ -554,6 +640,7 @@ async function runMaster() {
           ? `${C.yellow}${networkGasMultiplier.toFixed(2)}x(中)${C.reset}`
           : `${C.red}${networkGasMultiplier.toFixed(2)}x(高)${C.reset}`;
 
+    const memMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
     const urgencyMeta = getUrgencyMeta(remoteLatestUrgency);
     const updateBadge = remoteLatestVersion && compareVersions(remoteLatestVersion, SCRIPT_VERSION) > 0
       ? ` ${urgencyMeta.color}【有新版 ${remoteLatestVersion} · ${urgencyMeta.badge}】${C.reset}${C.bold}`
@@ -570,6 +657,7 @@ async function runMaster() {
       `24h成: ${C.green}小${okSmall24h}/大${okLarge24h}${C.reset} | ` +
       `活跃IP: ${C.cyan}${activeIps}/${totalIps}${C.reset}` +
       (restingIps > 0 ? ` ${C.red}(休息${restingIps})${C.reset}` : "") +
+      ` | 内存: ${C.dim}${memMb}MB${C.reset}` +
       ` | Gas: ${gasStr}` +
       ` | 推理: ${inferViaProxy ? `${C.cyan}代理${C.reset}` : `${C.dim}直连${C.reset}`}` +
       `  ${C.dim}(←/→调宽 · D切换 · P推理 · I列宽 · S导出)${C.reset}`
@@ -593,103 +681,182 @@ async function runMaster() {
       return { stStr, wStr, cStr };
     };
 
-    const idW = totalIps >= 100 ? 5 : 4;
-    let wW = Math.max(4, String(totalWallets).length + 1);
-    const ipW = 15;
-    let stW = 13;
-    const cW = 2;
-    const maxCols = totalIps <= 16 ? 1 : Math.min(6, Math.ceil(totalIps / 12));
-    const colWWithIp = idW + 1 + ipW + 1 + wW + 1 + stW + 1 + cW;
-    const colWNoIp = idW + 1 + wW + 1 + stW + 1 + cW;
-
-    let bestWithIp = 1;
-    for (let n = maxCols; n >= 2; n--) {
-      if (n * colWWithIp + (n - 1) * 3 <= cols - 1) {
-        bestWithIp = n;
-        break;
+    const isLargeFleet = totalIps > 240;
+    if (isLargeFleet) {
+      let claimingIps = 0;
+      let checkingIps = 0;
+      let idleIps = 0;
+      let errIps = 0;
+      let startingIps = 0;
+      let totalClaimedToday = 0;
+      const activeWorkers = [];
+      for (const s of workerStates.values()) {
+        totalClaimedToday += s.claimedToday;
+        const st = s.ipStatus || "";
+        if (s.restingUntil > nowTs) continue;
+        if (/发起领水|刚领/.test(st)) {
+          claimingIps++;
+          activeWorkers.push(s);
+        } else if (/查余额|拥堵|排队/.test(st)) {
+          checkingIps++;
+          activeWorkers.push(s);
+        } else if (/异常|失败|超时/.test(st)) {
+          errIps++;
+          activeWorkers.push(s);
+        } else if (/启动中/.test(st)) {
+          startingIps++;
+        } else {
+          idleIps++;
+        }
       }
-    }
-    let bestNoIp = 1;
-    for (let n = maxCols; n >= 2; n--) {
-      if (n * colWNoIp + (n - 1) * 3 <= cols - 1) {
-        bestNoIp = n;
-        break;
+      if (ipDisplayMode % 2 === 0) {
+        tableLines.push(
+          `${C.cyan}IP大户看板${C.reset} (${totalIps} IP · 单进程模式) | ` +
+          `并发槽: ${C.yellow}${claimGate.getActive()}/${maxClaimConcurrency}${C.reset} | ` +
+          `今日总领水: ${C.green}${totalClaimedToday}${C.reset} | ` +
+          `领水中: ${C.yellow}${claimingIps}${C.reset} | ` +
+          `查余额/队列: ${checkingIps} | ` +
+          `休息中: ${restingIps > 0 ? C.red : C.dim}${restingIps}${C.reset} | ` +
+          `待命: ${C.green}${idleIps}${C.reset}` +
+          (startingIps > 0 ? ` | 启动中: ${C.dim}${startingIps}${C.reset}` : "") +
+          ` | 异常: ${errIps > 0 ? C.red : C.dim}${errIps}${C.reset}`
+        );
+        if (activeWorkers.length === 0) {
+          tableLines.push(`${C.dim}活跃IP: (当前暂无活跃领水IP，按 I 键切换活跃IP明细)${C.reset}`);
+          tableLines.push(`${C.dim}提示: 全量 ${totalIps} 条IP单进程安全隔离运行中，下方实时查看领水与推理喜报${C.reset}`);
+        } else {
+          const snippets = activeWorkers.slice(0, 8).map((s) => {
+            const idStr = `IP${String(s.wid).padStart(totalIps >= 1000 ? 4 : 3, "0")}`;
+            const wLbl = s.currentWalletLabel && s.currentWalletLabel !== "-" ? s.currentWalletLabel : "";
+            return `[${C.cyan}${idStr}${C.reset} ${C.yellow}${wLbl}${C.reset} ${s.ipStatus}]`;
+          });
+          tableLines.push(`活跃IP(1/2): ${snippets.slice(0, 4).join(" ")}`);
+          tableLines.push(
+            snippets.length > 4
+              ? `活跃IP(2/2): ${snippets.slice(4, 8).join(" ")}`
+              : `${C.dim}提示: 按 I 键可切换查看活跃IP详细列表，按 S 键导出全量 ${totalWallets} 号对账单${C.reset}`
+          );
+        }
+        tableLines.push(`${C.bold}${"=".repeat(Math.min(cols - 1, 140))}${C.reset}`);
+      } else {
+        const maxRows = Math.min(18, Math.max(4, Math.floor(rows / 3)));
+        const sortedActive = activeWorkers
+          .slice()
+          .sort((a, b) => (/发起领水/.test(b.ipStatus) ? 1 : 0) - (/发起领水/.test(a.ipStatus) ? 1 : 0))
+          .slice(0, maxRows);
+        tableLines.push(
+          `${padCell("IP", 7)} | ${padCell("出口IP", 16)} | ${padCell("当前钱包", 10)} | ${padCell("IP状态", 24)} | 已领`
+        );
+        tableLines.push("--------+------------------+------------+--------------------------+------");
+        for (const s of sortedActive) {
+          const idStr = `IP${String(s.wid).padStart(totalIps >= 1000 ? 4 : 3, "0")}`;
+          const { stStr, wStr, cStr } = colorStatus(s);
+          tableLines.push(
+            `${padCell(idStr, 7)} | ${padCell(s.exitIp || "-", 16)} | ${padCell(wStr, 10)} | ${padCell(stStr, 24)} | ${cStr}`
+          );
+        }
+        tableLines.push(`${C.dim}... (共 ${totalIps} IP，仅展示活跃前 ${sortedActive.length} 条，按 I 键切回汇总看板)${C.reset}`);
+        tableLines.push(`${C.bold}==========================================================================${C.reset}`);
       }
-    }
+    } else {
+      const idW = totalIps >= 100 ? 5 : 4;
+      let wW = Math.max(4, String(totalWallets).length + 1);
+      const ipW = 15;
+      let stW = 13;
+      const cW = 2;
+      const maxCols = totalIps <= 16 ? 1 : Math.min(6, Math.ceil(totalIps / 12));
+      const colWWithIp = idW + 1 + ipW + 1 + wW + 1 + stW + 1 + cW;
+      const colWNoIp = idW + 1 + wW + 1 + stW + 1 + cW;
 
-    let numCols = 1;
-    let showIp = true;
-    if (ipDisplayMode === 1 && bestNoIp >= 2) {
-      numCols = bestNoIp;
-      showIp = false;
-    } else if (ipDisplayMode === 2 && bestWithIp >= 2) {
-      numCols = bestWithIp;
-      showIp = true;
-    } else if (bestWithIp >= 2) {
-      const rowsWithIp = Math.ceil(totalIps / bestWithIp) + 5;
-      if (rows - rowsWithIp < 12 && bestNoIp > bestWithIp) {
+      let bestWithIp = 1;
+      for (let n = maxCols; n >= 2; n--) {
+        if (n * colWWithIp + (n - 1) * 3 <= cols - 1) {
+          bestWithIp = n;
+          break;
+        }
+      }
+      let bestNoIp = 1;
+      for (let n = maxCols; n >= 2; n--) {
+        if (n * colWNoIp + (n - 1) * 3 <= cols - 1) {
+          bestNoIp = n;
+          break;
+        }
+      }
+
+      let numCols = 1;
+      let showIp = true;
+      if (ipDisplayMode === 1 && bestNoIp >= 2) {
         numCols = bestNoIp;
         showIp = false;
-      } else {
+      } else if (ipDisplayMode === 2 && bestWithIp >= 2) {
         numCols = bestWithIp;
         showIp = true;
+      } else if (bestWithIp >= 2) {
+        const rowsWithIp = Math.ceil(totalIps / bestWithIp) + 5;
+        if (rows - rowsWithIp < 12 && bestNoIp > bestWithIp) {
+          numCols = bestNoIp;
+          showIp = false;
+        } else {
+          numCols = bestWithIp;
+          showIp = true;
+        }
+      } else if (bestNoIp >= 2) {
+        numCols = bestNoIp;
+        showIp = false;
       }
-    } else if (bestNoIp >= 2) {
-      numCols = bestNoIp;
-      showIp = false;
-    }
 
-    if (numCols === 1) {
-      tableLines.push(
-        `${padCell("IP", 6)} | ${padCell("出口IP", 16)} | ${padCell("当前钱包", 10)} | ${padCell("IP状态", 24)} | 已领`
-      );
-      tableLines.push("-------+------------------+------------+--------------------------+------");
-      for (let i = 1; i <= totalIps; i++) {
-        const s = workerStates.get(i);
-        const idStr = `IP${String(i).padStart(2, "0")}`;
-        const { stStr, wStr, cStr } = colorStatus(s);
+      if (numCols === 1) {
         tableLines.push(
-          `${padCell(idStr, 6)} | ${padCell(s.exitIp || "-", 16)} | ${padCell(wStr, 10)} | ${padCell(stStr, 24)} | ${cStr}`
+          `${padCell("IP", 6)} | ${padCell("出口IP", 16)} | ${padCell("当前钱包", 10)} | ${padCell("IP状态", 24)} | 已领`
         );
-      }
-      tableLines.push(`${C.bold}=========================================================================${C.reset}`);
-    } else {
-      if (numCols === 2 && showIp && cols >= 2 * (colWWithIp + 5) + 4) {
-        stW = 16;
-        wW = Math.max(6, wW);
-      }
-      const colW = showIp
-        ? idW + 1 + ipW + 1 + wW + 1 + stW + 1 + cW
-        : idW + 1 + wW + 1 + stW + 1 + cW;
-      const perCol = Math.ceil(totalIps / numCols);
-
-      const formatCol = (idx) => {
-        if (idx > totalIps) return " ".repeat(colW);
-        const s = workerStates.get(idx);
-        const idStr = `IP${String(idx).padStart(2, "0")}`;
-        const { stStr, wStr, cStr } = colorStatus(s);
-        if (showIp) {
-          return `${fitCell(idStr, idW)} ${fitCell(s.exitIp || "-", ipW)} ${fitCell(wStr, wW)} ${fitCell(stStr, stW)} ${fitCell(cStr, cW)}`;
+        tableLines.push("-------+------------------+------------+--------------------------+------");
+        for (let i = 1; i <= totalIps; i++) {
+          const s = workerStates.get(i);
+          const idStr = `IP${String(i).padStart(2, "0")}`;
+          const { stStr, wStr, cStr } = colorStatus(s);
+          tableLines.push(
+            `${padCell(idStr, 6)} | ${padCell(s.exitIp || "-", 16)} | ${padCell(wStr, 10)} | ${padCell(stStr, 24)} | ${cStr}`
+          );
         }
-        return `${fitCell(idStr, idW)} ${fitCell(wStr, wW)} ${fitCell(stStr, stW)} ${fitCell(cStr, cW)}`;
-      };
-
-      const hdrCell = showIp
-        ? `${fitCell("IP", idW)} ${fitCell("出口IP", ipW)} ${fitCell("号", wW)} ${fitCell("IP状态", stW)} ${fitCell("领", cW)}`
-        : `${fitCell("IP", idW)} ${fitCell("号", wW)} ${fitCell("IP状态", stW)} ${fitCell("领", cW)}`;
-      const ruleCell = "-".repeat(colW);
-
-      tableLines.push(Array(numCols).fill(hdrCell).join(" | "));
-      tableLines.push(Array(numCols).fill(ruleCell).join("-+-"));
-      for (let r = 0; r < perCol; r++) {
-        const rowCells = [];
-        for (let c = 0; c < numCols; c++) {
-          rowCells.push(formatCol(r + 1 + c * perCol));
+        tableLines.push(`${C.bold}=========================================================================${C.reset}`);
+      } else {
+        if (numCols === 2 && showIp && cols >= 2 * (colWWithIp + 5) + 4) {
+          stW = 16;
+          wW = Math.max(6, wW);
         }
-        tableLines.push(rowCells.join(" | "));
+        const colW = showIp
+          ? idW + 1 + ipW + 1 + wW + 1 + stW + 1 + cW
+          : idW + 1 + wW + 1 + stW + 1 + cW;
+        const perCol = Math.ceil(totalIps / numCols);
+
+        const formatCol = (idx) => {
+          if (idx > totalIps) return " ".repeat(colW);
+          const s = workerStates.get(idx);
+          const idStr = `IP${String(idx).padStart(2, "0")}`;
+          const { stStr, wStr, cStr } = colorStatus(s);
+          if (showIp) {
+            return `${fitCell(idStr, idW)} ${fitCell(s.exitIp || "-", ipW)} ${fitCell(wStr, wW)} ${fitCell(stStr, stW)} ${fitCell(cStr, cW)}`;
+          }
+          return `${fitCell(idStr, idW)} ${fitCell(wStr, wW)} ${fitCell(stStr, stW)} ${fitCell(cStr, cW)}`;
+        };
+
+        const hdrCell = showIp
+          ? `${fitCell("IP", idW)} ${fitCell("出口IP", ipW)} ${fitCell("号", wW)} ${fitCell("IP状态", stW)} ${fitCell("领", cW)}`
+          : `${fitCell("IP", idW)} ${fitCell("号", wW)} ${fitCell("IP状态", stW)} ${fitCell("领", cW)}`;
+        const ruleCell = "-".repeat(colW);
+
+        tableLines.push(Array(numCols).fill(hdrCell).join(" | "));
+        tableLines.push(Array(numCols).fill(ruleCell).join("-+-"));
+        for (let r = 0; r < perCol; r++) {
+          const rowCells = [];
+          for (let c = 0; c < numCols; c++) {
+            rowCells.push(formatCol(r + 1 + c * perCol));
+          }
+          tableLines.push(rowCells.join(" | "));
+        }
+        const totalTableW = numCols * colW + (numCols - 1) * 3;
+        tableLines.push(`${C.bold}${"=".repeat(Math.min(cols - 1, totalTableW))}${C.reset}`);
       }
-      const totalTableW = numCols * colW + (numCols - 1) * 3;
-      tableLines.push(`${C.bold}${"=".repeat(Math.min(cols - 1, totalTableW))}${C.reset}`);
     }
 
     const logCapacity = Math.max(2, rows - tableLines.length - 3);
@@ -816,11 +983,24 @@ async function runMaster() {
   }
 
   const restoreTerminal = () => {
+    flushPoolStateSync();
     if (process.stdout.isTTY) process.stdout.write("\x1b[?25h");
     if (process.stdin.isTTY) {
       try { process.stdin.setRawMode(false); } catch {}
     }
   };
+
+  process.on("unhandledRejection", (err) => {
+    const msg = `[${now()}] [守护] 拦截未处理异步异常: ${err?.message || err}`;
+    pushLog(`${C.red}${msg}${C.reset}`);
+    scheduleRender();
+  });
+  process.on("uncaughtException", (err) => {
+    const msg = `[${now()}] [守护] 拦截未捕获异常: ${err?.message || err}`;
+    pushLog(`${C.red}${msg}${C.reset}`);
+    flushPoolStateSync();
+    scheduleRender();
+  });
 
   if (process.stdout.isTTY) {
     process.stdout.write("\x1b[?25l\x1b[2J\x1b[H");
@@ -828,10 +1008,10 @@ async function runMaster() {
       process.stdout.write("\x1b[2J\x1b[H");
       renderScreen();
     });
-    process.on("exit", restoreTerminal);
-    process.on("SIGINT", () => { restoreTerminal(); process.exit(0); });
-    process.on("SIGTERM", () => { restoreTerminal(); process.exit(0); });
   }
+  process.on("exit", restoreTerminal);
+  process.on("SIGINT", () => { restoreTerminal(); process.exit(0); });
+  process.on("SIGTERM", () => { restoreTerminal(); process.exit(0); });
 
   const exportStatsReport = () => {
     const wallets = Array.from(walletMap.values()).sort((a, b) => a.idx - b.idx);
@@ -1447,27 +1627,31 @@ async function runMaster() {
     voucherSyncRunning = true;
     const wallets = Array.from(walletMap.values());
     try {
-      // 第一步：直接从链上 RPC 批量拉取全部钱包实时可用余额与锁定余额（零限流）
+      // 第一步：直接从链上 RPC 分批(每200个)拉取全部钱包实时可用余额与锁定余额（零限流）
       let api = null;
       try {
-        api = await connectRpcWithTimeout(25_000);
-        const accts = await api.query.system.account.multi(wallets.map((w) => w.address));
-        for (let i = 0; i < wallets.length; i++) {
-          const w = wallets[i];
-          const acct = accts[i];
-          if (!acct?.data) continue;
-          const free = Number(formatRawFlop(BigInt(acct.data.free.toString())));
-          const reserved = Number(formatRawFlop(BigInt(acct.data.reserved.toString())));
-          syncWalletMetrics(w, { free, reserved }, false);
-          if (w.free >= MIN_INFER_FLOP && w.status !== "inferring" && w.status !== "funded" && w.status !== "claiming") {
-            const pIdx = walletPool.indexOf(w.idx);
-            if (pIdx !== -1) walletPool.splice(pIdx, 1);
-            w.status = "funded";
-            w.readyAt = 0;
-            if (!inferenceQueue.some((x) => x.walletIdx === w.idx)) {
-              inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 5_000 });
+        api = await connectRpcWithTimeout(45_000);
+        for (let offset = 0; offset < wallets.length; offset += 200) {
+          const chunk = wallets.slice(offset, offset + 200);
+          const accts = await api.query.system.account.multi(chunk.map((w) => w.address));
+          for (let i = 0; i < chunk.length; i++) {
+            const w = chunk[i];
+            const acct = accts[i];
+            if (!acct?.data) continue;
+            const free = Number(formatRawFlop(BigInt(acct.data.free.toString())));
+            const reserved = Number(formatRawFlop(BigInt(acct.data.reserved.toString())));
+            syncWalletMetrics(w, { free, reserved }, false);
+            if (w.free >= MIN_INFER_FLOP && w.status !== "inferring" && w.status !== "funded" && w.status !== "claiming") {
+              const pIdx = walletPool.indexOf(w.idx);
+              if (pIdx !== -1) walletPool.splice(pIdx, 1);
+              w.status = "funded";
+              w.readyAt = 0;
+              if (!inferenceQueue.some((x) => x.walletIdx === w.idx)) {
+                inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 5_000 });
+              }
             }
           }
+          if (offset + 200 < wallets.length) await sleep(100);
         }
         savePoolState(poolState);
         scheduleRender();
@@ -1662,9 +1846,9 @@ async function runMaster() {
   }
 
   setInterval(() => {
-    if (activeInferCount >= MAX_TOTAL_INFERENCES || inferenceQueue.length === 0) return;
+    if (activeInferCount >= maxTotalInferences || inferenceQueue.length === 0) return;
     const nowTs = Date.now();
-    for (let i = 0; i < inferenceQueue.length && activeInferCount < MAX_TOTAL_INFERENCES; i++) {
+    for (let i = 0; i < inferenceQueue.length && activeInferCount < maxTotalInferences; i++) {
       if (inferenceQueue[i].readyAt <= nowTs) {
         const item = inferenceQueue.splice(i, 1)[0];
         i--;
@@ -1690,297 +1874,144 @@ async function runMaster() {
   pushLog(`${C.cyan}[${now()}] [${SCRIPT_VERSION}更新] ${SCRIPT_CHANGELOG}${C.reset}`, "启动方案B");
   renderScreen();
 
-  for (let i = 0; i < totalIps; i++) {
-    const wid = i + 1;
-    const child = spawn(process.execPath, [selfPath], {
-      cwd: process.cwd(),
-      env: {
-        ...process.env,
-        FLOP_POOL_WORKER: "1",
-        WORKER_ID: String(wid),
-        PROXY_URL: proxies[i],
-      },
-      stdio: ["ignore", "pipe", "pipe", "ipc"],
-    });
+  const workerLog = (prefix, rawMsg, good = false) => {
+    const routine = isRoutineLine(rawMsg);
+    pushLog(colorizeLine(prefix, rawMsg), good ? rawMsg : rawMsg);
+    if (logMode === 0 || (logMode === 1 && isGoodNewsLine(rawMsg)) || !routine) {
+      scheduleRender();
+    }
+  };
 
+  async function runVirtualIpWorker(wid) {
     const wState = workerStates.get(wid);
-    wState.child = child;
+    if (!wState) return;
     const prefix = `[IP${String(wid).padStart(2, "0")}]`;
 
-    child.on("message", (msg) => {
-      if (!msg?.type) return;
-
-      if (msg.type === "take_wallet") {
-        recycleCoolingWallets();
-        if (walletPool.length === 0) {
-          wState.currentWalletLabel = "-";
-          wState.ipStatus = "待命(池空)";
-          child.send({ type: "no_wallet" });
-          scheduleRender();
-          return;
-        }
-        const wIdx = popNextWalletFromPool();
-        const w = walletMap.get(wIdx);
-        w.status = "claiming";
-        w.assignedWid = wid;
-        wState.currentWalletLabel = `#${wIdx}`;
-        wState.ipStatus = "查余额中";
-        wState.restingUntil = 0;
-        wState.restReason = "";
-        child.send({
-          type: "assign_wallet",
-          walletIdx: wIdx,
-          mnemonic: w.mnemonic,
-          address: w.address,
-          nonce: poolState[w.address]?.nonce || null,
+    const getAgent = () => {
+      if (!wState.agent) {
+        wState.agent = new ProxyAgent({
+          uri: wState.proxyUrl,
+          connections: 2,
+          keepAliveTimeout: 10_000,
+          keepAliveMaxTimeout: 15_000,
         });
-        scheduleRender();
-        return;
       }
-
-      if (msg.type === "save_nonce") {
-        poolState[msg.address] = { ...(poolState[msg.address] || {}), nonce: msg.nonce };
-        savePoolState(poolState);
-        return;
-      }
-
-      if (msg.type === "wallet_snapshot") {
-        const w = walletMap.get(msg.walletIdx);
-        if (w) syncWalletMetrics(w, msg, true);
-        scheduleRender();
-        return;
-      }
-
-      if (msg.type === "wallet_funded") {
-        const w = walletMap.get(msg.walletIdx);
-        if (w) {
-          syncWalletMetrics(w, msg, true);
-          w.status = "funded";
-          w.assignedWid = null;
-          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() });
-        }
-        wState.consecutiveIpFails = 0;
-        wState.currentWalletLabel = "-";
-        scheduleRender();
-        return;
-      }
-
-      if (msg.type === "wallet_locked") {
-        const w = walletMap.get(msg.walletIdx);
-        if (w) {
-          syncWalletMetrics(w, msg, true);
-          w.status = "channel_locked";
-          w.readyAt = Date.now() + 25 * 60 * 1000;
-          w.assignedWid = null;
-        }
-        wState.consecutiveIpFails = 0;
-        wState.currentWalletLabel = "-";
-        scheduleRender();
-        return;
-      }
-
-      if (msg.type === "wallet_claimed") {
-        const w = walletMap.get(msg.walletIdx);
-        if (w) {
-          delete poolState[w.address]?.nonce;
-          poolState[w.address] = { ...(poolState[w.address] || {}), lastClaimAt: Date.now() };
-          savePoolState(poolState);
-          w.status = "funded";
-          w.assignedWid = null;
-          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 20_000 });
-        }
-        wState.claimedToday++;
-        wState.consecutiveIpFails = 0;
-        wState.currentWalletLabel = "-";
-        wState.ipStatus = `刚领#${msg.walletIdx}`;
-        const line = `[${now()}] [号#${msg.walletIdx}] 领水成功! 到账 ${msg.amount} FLOP, txHash=${msg.txHash}`;
-        pushLog(colorizeLine(prefix, line), line);
-        appendEventLog(
-          FAUCET_LOG_FILE,
-          `${prefix} [号#${msg.walletIdx}] 地址=${msg.address} | 到账 ${msg.amount} FLOP | txHash=${msg.txHash}`
-        );
-        scheduleRender();
-        return;
-      }
-
-      if (msg.type === "wallet_cooldown") {
-        const w = walletMap.get(msg.walletIdx);
-        if (w) {
-          delete poolState[w.address]?.nonce;
-          poolState[w.address] = { ...(poolState[w.address] || {}), nextRunAt: msg.nextRunAt };
-          savePoolState(poolState);
-          w.status = "cooling";
-          w.readyAt = msg.nextRunAt;
-          w.assignedWid = null;
-        }
-        wState.consecutiveIpFails = 0;
-        wState.currentWalletLabel = "-";
-        scheduleRender();
-        return;
-      }
-
-      if (msg.type === "wallet_ip_error") {
-        const w = walletMap.get(msg.walletIdx);
-        if (w) {
-          w.status = "queued";
-          w.assignedWid = null;
-          walletPool.push(w.idx);
-        }
-        wState.currentWalletLabel = "-";
-        wState.consecutiveIpFails++;
-
-        if (walletPool.length > totalIps && wState.consecutiveIpFails === 1) {
-          const line = `号#${msg.walletIdx}已回池，池内号多(${walletPool.length}>${totalIps})，换下一个号试探一次 (${msg.reason})...`;
-          pushLog(colorizeLine(prefix, line), line);
-          child.send({ type: "retry_next_wallet" });
-        } else {
-          const finalRestMs = Math.max(60_000, Number(msg.restMs) || 30 * 60 * 1000);
-          wState.consecutiveIpFails = 0;
-          wState.restingUntil = Date.now() + finalRestMs;
-          wState.restReason = msg.reason || "";
-          wState.ipStatus = `休息中(${Math.ceil(finalRestMs / 60_000)}m)`;
-          const reasonHint = walletPool.length <= totalIps ? "池内号<=IP数" : "连续2个号失败";
-          const line = `${msg.reason} (${reasonHint})，号#${msg.walletIdx}已回池，本IP休息 ${Math.ceil(finalRestMs / 60_000)}m`;
-          pushLog(colorizeLine(prefix, line), line);
-          child.send({ type: "ip_rest", restMs: finalRestMs, reason: msg.reason });
-        }
-        scheduleRender();
-      }
-    });
-
-    const forward = (stream, isErr) => {
-      let buf = "";
-      stream.on("data", (chunk) => {
-        buf += chunk.toString("utf8");
-        const lines = buf.split(/\r?\n/);
-        buf = lines.pop() || "";
-        for (const l of lines) {
-          if (!l.trim()) continue;
-          if (!isErr && l.startsWith("@@STATE ")) {
-            try {
-              const patch = JSON.parse(l.slice(8));
-              Object.assign(wState, patch);
-              scheduleRender();
-            } catch {}
-            continue;
-          }
-          if (isNoiseLine(l)) continue;
-          const routine = isRoutineLine(l);
-          pushLog(colorizeLine(prefix, l), l);
-          if (logMode === 0 || (logMode === 1 && isGoodNewsLine(l)) || !routine) {
-            scheduleRender();
-          }
-        }
-      });
+      return wState.agent;
     };
-    forward(child.stdout, false);
-    forward(child.stderr, true);
 
-    child.on("exit", (code) => {
-      for (const w of walletMap.values()) {
-        if (w.status === "claiming" && w.assignedWid === wid) {
-          w.status = "queued";
-          w.assignedWid = null;
-          walletPool.push(w.idx);
-        }
+    const releaseAgent = () => {
+      if (!wState.agent) return;
+      const a = wState.agent;
+      wState.agent = null;
+      a.close().catch(() => {});
+    };
+
+    const runWithProxy = (fn) =>
+      proxyContext.run({ wid, proxyUrl: wState.proxyUrl, agent: getAgent() }, fn);
+
+    try {
+      const ipTimeout = totalIps > 240 ? 8_000 : 15_000;
+      const ipInfo = await claimGate(() =>
+        runWithProxy(async () => {
+          const r = await fetch("https://api.ipify.org?format=json", { signal: AbortSignal.timeout(ipTimeout) });
+          return await r.json();
+        })
+      );
+      if (ipInfo?.ip) wState.exitIp = ipInfo.ip;
+      wState.ipStatus = "就绪";
+    } catch (e) {
+      wState.ipStatus = "测速超时";
+      if (totalIps <= 240) {
+        workerLog(prefix, `[${now()}] 代理检测超时 (${e.message})，将直接尝试领水验证...`);
       }
-      wState.ipStatus = `已退出(${code})`;
-      pushLog(`${C.red}${prefix} 进程退出 (code=${code})${C.reset}`);
-      scheduleRender();
-    });
+    }
+    scheduleRender();
 
-    await sleep(totalIps >= 100 ? 400 : totalIps > 25 ? 800 : 1_500);
-  }
-}
+    async function claimOnceForWallet(w, initNonce) {
+      const maxPending = 100;
+      let consecutiveErrors = 0;
+      let nonce = initNonce;
+      const tag = `[号#${w.idx}]`;
 
-// ==================== 工作进程模式：单代理每次只跑 1 个号 ====================
-async function runWorker() {
-  const emitState = (patch) => console.log("@@STATE " + JSON.stringify(patch));
-  const proxyUrl = process.env.PROXY_URL;
-  setGlobalDispatcher(new ProxyAgent(proxyUrl));
-
-  let hostIp = "-";
-  try { hostIp = new URL(proxyUrl).hostname; } catch {}
-  try {
-    const ipInfo = await (await fetch("https://api.ipify.org?format=json", { signal: AbortSignal.timeout(15_000) })).json();
-    if (ipInfo?.ip) hostIp = ipInfo.ip;
-    emitState({ exitIp: hostIp, ipStatus: "就绪" });
-  } catch (e) {
-    emitState({ exitIp: hostIp, ipStatus: "测速超时" });
-    console.error(`代理检测超时 (${e.message})，将直接尝试领水验证...`);
-  }
-
-  await cryptoWaitReady();
-  const keyring = new Keyring({ type: "sr25519", ss58Format: FLOP_SS58_FORMAT });
-
-  const rpcCall = (payload, expectedTypes) =>
-    new Promise((resolve) => {
-      const onMsg = (msg) => {
-        if (!msg || !expectedTypes.includes(msg.type)) return;
-        process.removeListener("message", onMsg);
-        resolve(msg);
-      };
-      process.on("message", onMsg);
-      process.send(payload);
-    });
-
-  async function claimOnceForWallet(pair, addr, tag, initNonce) {
-    const maxPending = 100;
-    let consecutiveErrors = 0;
-    let nonce = initNonce;
-
-    while (true) {
-      try {
-        const r = await fetch(`${TESTNET.faucet}/limits`, { signal: AbortSignal.timeout(15_000) });
-        if (r.status === 429) {
-          const w = Math.max(180, Number(r.headers.get("retry-after") || 3600) + 30);
-          return { outcome: "ip_error", reason: "429限流", restMs: w * 1000 };
+      while (true) {
+        let step;
+        try {
+          step = await claimGate(() =>
+            runWithProxy(async () => {
+              const r = await fetch(`${TESTNET.faucet}/limits`, { signal: AbortSignal.timeout(15_000) });
+              if (r.status === 429) {
+                const waitSec = Math.max(180, Number(r.headers.get("retry-after") || 3600) + 30);
+                return { type: "done", res: { outcome: "ip_error", reason: "429限流", restMs: waitSec * 1000 } };
+              }
+              if (!r.ok) {
+                return { type: "http_err", status: r.status };
+              }
+              const d = await r.json();
+              const pending = Number(d?.faucet?.pendingGrants ?? 999);
+              const remaining = BigInt(d?.faucet?.dailyCap?.remainingFlop ?? "0");
+              if (d?.faucet?.status !== "open" || d?.signingHeld || remaining <= 0n || pending > maxPending) {
+                return { type: "busy", pending };
+              }
+              if (!nonce) {
+                nonce = String(Date.now());
+                poolState[w.address] = { ...(poolState[w.address] || {}), nonce };
+                savePoolState(poolState);
+              }
+              wState.ipStatus = "发起领水中";
+              workerLog(prefix, `[${now()}] ${tag} 队列允许 (pending=${pending})，发起签名领水...`);
+              const res = await claimTestnetAgentFunds(w.address, { nonce, sign: (m) => u8aToHex(w.pair.sign(m)) });
+              return { type: "claim_res", res };
+            })
+          );
+        } catch (e) {
+          consecutiveErrors++;
+          wState.ipStatus = `异常(${consecutiveErrors}/3)`;
+          workerLog(prefix, `[${now()}] ${tag} 领水异常 (${consecutiveErrors}/3): ${e.message}`);
+          if (consecutiveErrors >= 3) {
+            return { outcome: "ip_error", reason: "连续异常3次", restMs: 30 * 60 * 1000 };
+          }
+          await sleep(30_000);
+          continue;
         }
-        if (!r.ok) {
+
+        if (step.type === "done") return step.res;
+        if (step.type === "http_err") {
           consecutiveErrors++;
           if (consecutiveErrors >= 3) {
-            return { outcome: "ip_error", reason: `连续HTTP ${r.status}`, restMs: 30 * 60 * 1000 };
+            return { outcome: "ip_error", reason: `连续HTTP ${step.status}`, restMs: 30 * 60 * 1000 };
           }
-          await sleep(30_000); continue;
+          await sleep(30_000);
+          continue;
         }
-        const d = await r.json();
-        const pending = Number(d?.faucet?.pendingGrants ?? 999);
-        const remaining = BigInt(d?.faucet?.dailyCap?.remainingFlop ?? "0");
-        if (d?.faucet?.status !== "open" || d?.signingHeld || remaining <= 0n || pending > maxPending) {
-          emitState({ ipStatus: `拥堵(p=${pending})` });
-          console.log(`[${now()}] ${tag} 暂不出手 (pending=${pending})，等 30s...`);
-          await sleep(30_000); continue;
-        }
-
-        if (!nonce) {
-          nonce = String(Date.now());
-          process.send({ type: "save_nonce", address: addr, nonce });
+        if (step.type === "busy") {
+          wState.ipStatus = `拥堵(p=${step.pending})`;
+          workerLog(prefix, `[${now()}] ${tag} 暂不出手 (pending=${step.pending})，等 30s...`);
+          await sleep(30_000);
+          continue;
         }
 
-        emitState({ ipStatus: "发起领水中" });
-        console.log(`[${now()}] ${tag} 队列允许 (pending=${pending})，发起签名领水...`);
-        const res = await claimTestnetAgentFunds(addr, { nonce, sign: (m) => u8aToHex(pair.sign(m)) });
+        const res = step.res;
         consecutiveErrors = 0;
-
         if (res.outcome === "accepted") {
           return { outcome: "accepted", amount: res.amount, txHash: res.txHash };
         }
         if (res.status === 429) {
-          const w = Math.max(180, Number(res.retryAfterSeconds || 3600) + 30);
+          const waitSec = Math.max(180, Number(res.retryAfterSeconds || 3600) + 30);
           const reasonStr = String(res.reason || "").toLowerCase();
-          if (reasonStr.includes("agent") || reasonStr.includes("address") || (w > 7200 && !reasonStr.includes("ip"))) {
-            return { outcome: "wallet_cooldown", nextRunAt: Date.now() + w * 1000, reason: res.reason || "429" };
+          if (reasonStr.includes("agent") || reasonStr.includes("address") || (waitSec > 7200 && !reasonStr.includes("ip"))) {
+            return { outcome: "wallet_cooldown", nextRunAt: Date.now() + waitSec * 1000, reason: res.reason || "429" };
           }
           return {
             outcome: "ip_error",
             reason: reasonStr.includes("ip") ? "IP24h上限" : "429限流",
-            restMs: w * 1000,
+            restMs: waitSec * 1000,
           };
         }
         if (res.outcome === "unknown" || res.status === 503) {
-          emitState({ ipStatus: "排队重试中" });
-          console.log(`[${now()}] ${tag} 水龙头繁忙，保留 nonce，30s 后重试...`);
-          await sleep(30_000); continue;
+          wState.ipStatus = "排队重试中";
+          workerLog(prefix, `[${now()}] ${tag} 水龙头繁忙，保留 nonce，30s 后重试...`);
+          await sleep(30_000);
+          continue;
         }
         if (res.outcome === "refused") {
           if (res.reason === "agent_spend_missing") {
@@ -1996,97 +2027,152 @@ async function runWorker() {
           return { outcome: "ip_error", reason: res.reason || res.error || "被拒", restMs: 5 * 60 * 1000 };
         }
         await sleep(60_000);
-      } catch (e) {
-        consecutiveErrors++;
-        emitState({ ipStatus: `异常(${consecutiveErrors}/3)` });
-        console.log(`[${now()}] ${tag} 领水异常 (${consecutiveErrors}/3): ${e.message}`);
-        if (consecutiveErrors >= 3) {
-          return { outcome: "ip_error", reason: "连续异常3次", restMs: 30 * 60 * 1000 };
+      }
+    }
+
+    async function handleIpError(w, reason, restMs) {
+      w.status = "queued";
+      w.assignedWid = null;
+      walletPool.push(w.idx);
+      wState.currentWalletLabel = "-";
+      wState.consecutiveIpFails++;
+
+      if (walletPool.length > totalIps && wState.consecutiveIpFails === 1) {
+        workerLog(prefix, `号#${w.idx}已回池，池内号多(${walletPool.length}>${totalIps})，换下一个号试探一次 (${reason})...`);
+        scheduleRender();
+        return;
+      }
+
+      const finalRestMs = Math.max(60_000, Number(restMs) || 30 * 60 * 1000);
+      wState.consecutiveIpFails = 0;
+      wState.restingUntil = Date.now() + finalRestMs;
+      wState.restReason = reason || "";
+      wState.ipStatus = `休息中(${Math.ceil(finalRestMs / 60_000)}m)`;
+      const reasonHint = walletPool.length <= totalIps ? "池内号<=IP数" : "连续2个号失败";
+      workerLog(prefix, `${reason} (${reasonHint})，号#${w.idx}已回池，本IP休息 ${Math.ceil(finalRestMs / 60_000)}m`);
+      if (finalRestMs >= 5 * 60 * 1000) releaseAgent();
+      scheduleRender();
+      await sleep(finalRestMs);
+      wState.restingUntil = 0;
+      wState.ipStatus = "休眠醒来";
+      scheduleRender();
+    }
+
+    while (true) {
+      let currentWallet = null;
+      try {
+        recycleCoolingWallets();
+        if (walletPool.length === 0) {
+          wState.currentWalletLabel = "-";
+          wState.ipStatus = "池空待命";
+          releaseAgent();
+          scheduleRender();
+          await sleep(30_000);
+          continue;
         }
-        await sleep(30_000);
+
+        const wIdx = popNextWalletFromPool();
+        const w = walletMap.get(wIdx);
+        if (!w) {
+          await sleep(5_000);
+          continue;
+        }
+        currentWallet = w;
+        w.status = "claiming";
+        w.assignedWid = wid;
+        wState.currentWalletLabel = `#${wIdx}`;
+        wState.ipStatus = "查余额中";
+        wState.restingUntil = 0;
+        wState.restReason = "";
+        scheduleRender();
+
+        const tag = `[号#${wIdx}]`;
+        let status;
+        try {
+          status = await claimGate(() => runWithProxy(() => getOnChainFreeFlop(w.address)));
+        } catch (e) {
+          workerLog(prefix, `[${now()}] ${tag} 查余额异常: ${e.message}`);
+          await handleIpError(w, "查余额超时", 10 * 60 * 1000);
+          continue;
+        }
+
+        syncWalletMetrics(w, status, true);
+        scheduleRender();
+
+        if (status.free >= MIN_INFER_FLOP) {
+          workerLog(prefix, `[${now()}] ${tag} 已有余额 ${status.free} FLOP，送去推理池，切下一个号`);
+          w.status = "funded";
+          w.assignedWid = null;
+          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() });
+          wState.consecutiveIpFails = 0;
+          wState.currentWalletLabel = "-";
+          scheduleRender();
+          continue;
+        }
+
+        if (status.reserved >= 0.4 || (status.free > 0.001 && status.free < 0.4 && status.vouchers === 0)) {
+          workerLog(prefix, `[${now()}] ${tag} 通道锁定/未结算 (free=${status.free}, reserved=${status.reserved})，切下一个号`);
+          w.status = "channel_locked";
+          w.readyAt = Date.now() + 25 * 60 * 1000;
+          w.assignedWid = null;
+          wState.consecutiveIpFails = 0;
+          wState.currentWalletLabel = "-";
+          scheduleRender();
+          continue;
+        }
+
+        const claimRes = await claimOnceForWallet(w, poolState[w.address]?.nonce || null);
+        if (claimRes.outcome === "accepted") {
+          delete poolState[w.address]?.nonce;
+          poolState[w.address] = { ...(poolState[w.address] || {}), lastClaimAt: Date.now() };
+          savePoolState(poolState);
+          w.status = "funded";
+          w.assignedWid = null;
+          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 20_000 });
+          wState.claimedToday++;
+          wState.consecutiveIpFails = 0;
+          wState.currentWalletLabel = "-";
+          wState.ipStatus = `刚领#${w.idx}`;
+          const line = `[${now()}] [号#${w.idx}] 领水成功! 到账 ${claimRes.amount} FLOP, txHash=${claimRes.txHash}`;
+          pushLog(colorizeLine(prefix, line), line);
+          appendEventLog(
+            FAUCET_LOG_FILE,
+            `${prefix} [号#${w.idx}] 地址=${w.address} | 到账 ${claimRes.amount} FLOP | txHash=${claimRes.txHash}`
+          );
+          scheduleRender();
+          await sleep(15_000);
+        } else if (claimRes.outcome === "wallet_cooldown") {
+          workerLog(prefix, `[${now()}] ${tag} 钱包冷却中 (${claimRes.reason})，放回冷却等待并切下一个号`);
+          delete poolState[w.address]?.nonce;
+          poolState[w.address] = { ...(poolState[w.address] || {}), nextRunAt: claimRes.nextRunAt };
+          savePoolState(poolState);
+          w.status = "cooling";
+          w.readyAt = claimRes.nextRunAt;
+          w.assignedWid = null;
+          wState.consecutiveIpFails = 0;
+          wState.currentWalletLabel = "-";
+          scheduleRender();
+        } else if (claimRes.outcome === "ip_error") {
+          await handleIpError(w, claimRes.reason, claimRes.restMs);
+        }
+      } catch (err) {
+        if (currentWallet && currentWallet.status === "claiming" && currentWallet.assignedWid === wid) {
+          currentWallet.status = "queued";
+          currentWallet.assignedWid = null;
+          walletPool.push(currentWallet.idx);
+        }
+        wState.currentWalletLabel = "-";
+        wState.ipStatus = "协程异常";
+        workerLog(prefix, `[${now()}] 协程异常已恢复: ${err?.message || err}`);
+        releaseAgent();
+        await sleep(15_000);
       }
     }
   }
 
-  while (true) {
-    const task = await rpcCall({ type: "take_wallet" }, ["assign_wallet", "no_wallet"]);
-    if (task.type === "no_wallet") {
-      emitState({ ipStatus: "池空待命", currentWalletLabel: "-" });
-      await sleep(30_000);
-      continue;
-    }
-
-    const pair = keyring.addFromUri(task.mnemonic);
-    const tag = `[号#${task.walletIdx}]`;
-
-    let status;
-    try {
-      status = await getOnChainFreeFlop(task.address);
-    } catch (e) {
-      console.log(`[${now()}] ${tag} 查余额异常: ${e.message}`);
-      const decision = await rpcCall(
-        { type: "wallet_ip_error", walletIdx: task.walletIdx, address: task.address, reason: "查余额超时", restMs: 10 * 60 * 1000 },
-        ["retry_next_wallet", "ip_rest"]
-      );
-      if (decision.type === "ip_rest") await sleep(decision.restMs);
-      continue;
-    }
-
-    process.send({
-      type: "wallet_snapshot",
-      walletIdx: task.walletIdx,
-      address: task.address,
-      free: status.free,
-      reserved: status.reserved,
-      vouchers: status.vouchers,
-    });
-
-    if (status.free >= MIN_INFER_FLOP) {
-      console.log(`[${now()}] ${tag} 已有余额 ${status.free} FLOP，送去推理池，切下一个号`);
-      process.send({ type: "wallet_funded", walletIdx: task.walletIdx, address: task.address, free: status.free, vouchers: status.vouchers });
-      continue;
-    }
-    if (status.reserved >= 0.5 || (status.free > 0.001 && status.vouchers === 0)) {
-      console.log(`[${now()}] ${tag} 通道锁定/未结算 (free=${status.free}, reserved=${status.reserved})，切下一个号`);
-      process.send({ type: "wallet_locked", walletIdx: task.walletIdx, address: task.address, free: status.free, vouchers: status.vouchers });
-      continue;
-    }
-
-    const claimRes = await claimOnceForWallet(pair, task.address, tag, task.nonce);
-    if (claimRes.outcome === "accepted") {
-      process.send({
-        type: "wallet_claimed",
-        walletIdx: task.walletIdx,
-        address: task.address,
-        amount: claimRes.amount,
-        txHash: claimRes.txHash,
-      });
-      await sleep(15_000);
-    } else if (claimRes.outcome === "wallet_cooldown") {
-      console.log(`[${now()}] ${tag} 钱包冷却中 (${claimRes.reason})，放回冷却等待并切下一个号`);
-      process.send({
-        type: "wallet_cooldown",
-        walletIdx: task.walletIdx,
-        address: task.address,
-        nextRunAt: claimRes.nextRunAt,
-        reason: claimRes.reason,
-      });
-    } else if (claimRes.outcome === "ip_error") {
-      const decision = await rpcCall(
-        {
-          type: "wallet_ip_error",
-          walletIdx: task.walletIdx,
-          address: task.address,
-          reason: claimRes.reason,
-          restMs: claimRes.restMs,
-        },
-        ["retry_next_wallet", "ip_rest"]
-      );
-      if (decision.type === "ip_rest") {
-        await sleep(decision.restMs);
-        emitState({ restingUntil: 0, ipStatus: "休眠醒来" });
-      }
-    }
+  for (let wid = 1; wid <= totalIps; wid++) {
+    runVirtualIpWorker(wid);
+    if (wid % 50 === 0) await sleep(50);
   }
 }
 
@@ -2126,8 +2212,6 @@ async function runInferWorker() {
 
 if (process.env.FLOP_POOL_INFER === "1") {
   runInferWorker().catch((e) => { console.error("InferWorker Fatal:", e?.message || e); process.exit(1); });
-} else if (process.env.FLOP_POOL_WORKER === "1") {
-  runWorker().catch((e) => { console.error("Worker Fatal:", e?.message || e); process.exit(1); });
 } else {
   runMaster().catch((e) => { console.error("Master Fatal:", e?.message || e); process.exit(1); });
 }

@@ -1,12 +1,12 @@
 {
-  "version": "v2.11",
+  "version": "v3.0",
   "urgency": "recommended",
-  "updatedAt": "2026-12-03T19:15:00+08:00",
-  "notes": "[建议更新/抽空重开] 查余额RPC超时放宽至45s + 主控复用单条只读RPC大幅减少高拥堵超时",
+  "updatedAt": "2026-12-03T23:00:00+08:00",
+  "notes": "[建议更新/抽空重开] 单进程低内存全新架构：支持10~2000+IP仅占1个进程(200号内存20GB→300MB)，千号自动切大户看板，Fail-Closed防串IP",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "eeb8d066b594c6a5c2460d2995f4f4cafcc6ac5e4eabbcdab145b23dd24b89e4",
-      "bytes": 81892
+      "sha256": "0d2a34d6cd6bfbf646c26495f078d71c1c3c8df515fd210d36cafa5ca08b540d",
+      "bytes": 86531
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
