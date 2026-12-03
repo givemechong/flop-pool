@@ -1,12 +1,12 @@
 {
-  "version": "v2.10",
-  "urgency": "optional",
-  "updatedAt": "2026-12-03T19:00:00+08:00",
-  "notes": "[可选更新/无需重开] 新增版本更新紧急程度分级提醒(紧急红/建议黄/可选青)，一眼判断要不要重开",
+  "version": "v2.11",
+  "urgency": "recommended",
+  "updatedAt": "2026-12-03T19:15:00+08:00",
+  "notes": "[建议更新/抽空重开] 查余额RPC超时放宽至45s + 主控复用单条只读RPC大幅减少高拥堵超时",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "a6d713d68a9e07088c84206205316c40ff694b2e5e1a0cf4512957e685679e39",
-      "bytes": 80634
+      "sha256": "eeb8d066b594c6a5c2460d2995f4f4cafcc6ac5e4eabbcdab145b23dd24b89e4",
+      "bytes": 81892
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",

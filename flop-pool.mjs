@@ -15,8 +15,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v2.10";
-const SCRIPT_CHANGELOG = "新增版本更新紧急程度分级提醒(紧急红/建议黄/可选青)，一眼判断要不要重开";
+const SCRIPT_VERSION = "v2.11";
+const SCRIPT_CHANGELOG = "查余额RPC超时放宽至45s + 主控复用单条只读RPC防拥堵限流 + 屏蔽无害WS堆栈噪点";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -101,7 +101,7 @@ const C = {
 };
 
 function isNoiseLine(l) {
-  return /API\/INIT:|RPC-CORE:|API-WS:/.test(l);
+  return /API\/INIT:|RPC-CORE:|API-WS:|Failed WS Request:|#onProviderConnect|^\s+at\s+/.test(l);
 }
 
 function formatErr(e, depth = 0) {
@@ -214,7 +214,7 @@ async function connectRpcWithTimeout(connectTimeoutMs = 25_000, rpcUrl = TESTNET
   }
 }
 
-async function connectInferRpc(preferredRpc, connectTimeoutMs = 35_000) {
+async function connectInferRpc(preferredRpc, connectTimeoutMs = 45_000) {
   try {
     return await connectRpcWithTimeout(connectTimeoutMs, TESTNET.rpc, 120_000);
   } catch (e) {
@@ -222,6 +222,38 @@ async function connectInferRpc(preferredRpc, connectTimeoutMs = 35_000) {
       return await connectRpcWithTimeout(connectTimeoutMs, preferredRpc, 120_000);
     }
     throw e;
+  }
+}
+
+const IS_MASTER_PROCESS = process.env.FLOP_POOL_WORKER !== "1" && process.env.FLOP_POOL_INFER !== "1";
+let sharedReadApi = null;
+let sharedReadApiConnecting = null;
+
+async function resetSharedReadApi(targetApi = null) {
+  const api = targetApi || sharedReadApi;
+  if (!api) return;
+  if (sharedReadApi === api) sharedReadApi = null;
+  try { await api.disconnect(); } catch {}
+}
+
+async function getSharedReadApi(connectTimeoutMs = 45_000) {
+  if (sharedReadApi && sharedReadApi.isConnected) return sharedReadApi;
+  if (sharedReadApiConnecting) return await sharedReadApiConnecting;
+  sharedReadApiConnecting = (async () => {
+    const api = await connectRpcWithTimeout(connectTimeoutMs, TESTNET.rpc, 120_000);
+    try {
+      api.on("disconnected", () => {
+        if (sharedReadApi === api) sharedReadApi = null;
+      });
+      api.on("error", () => {});
+    } catch {}
+    sharedReadApi = api;
+    return api;
+  })();
+  try {
+    return await sharedReadApiConnecting;
+  } finally {
+    sharedReadApiConnecting = null;
   }
 }
 
@@ -237,7 +269,7 @@ async function getOnChainFreeFlop(address) {
     }
     if (attempt === 0) await sleep(2_000);
   }
-  const api = await connectRpcWithTimeout(20_000);
+  const api = IS_MASTER_PROCESS ? await getSharedReadApi(45_000) : await connectRpcWithTimeout(45_000);
   let qTimer;
   try {
     const queryPromise = (async () => {
@@ -246,7 +278,7 @@ async function getOnChainFreeFlop(address) {
       return await at.query.system.account(address);
     })();
     const timeoutPromise = new Promise((_, reject) => {
-      qTimer = setTimeout(() => reject(new Error("RPC查余额超时(20s)")), 20_000);
+      qTimer = setTimeout(() => reject(new Error("RPC查余额超时(45s)")), 45_000);
     });
     const acct = await Promise.race([queryPromise, timeoutPromise]);
     return {
@@ -254,9 +286,14 @@ async function getOnChainFreeFlop(address) {
       reserved: Number(formatRawFlop(BigInt(acct.data.reserved.toString()))),
       vouchers: null,
     };
+  } catch (err) {
+    if (IS_MASTER_PROCESS) await resetSharedReadApi(api);
+    throw err;
   } finally {
     clearTimeout(qTimer);
-    await api.disconnect().catch(() => {});
+    if (!IS_MASTER_PROCESS) {
+      await api.disconnect().catch(() => {});
+    }
   }
 }
 
@@ -1321,7 +1358,7 @@ async function runMaster() {
             ...(pick.maxDurationSeconds ? { maxDurationSeconds: pick.maxDurationSeconds } : {}),
           });
         } else {
-          api = await connectInferRpc(pick.rpc, 35_000);
+          api = await connectInferRpc(pick.rpc, 45_000);
           res = await runDirectSession({
             api,
             signer: w.pair,
@@ -2062,7 +2099,7 @@ async function runInferWorker() {
   const pair = keyring.addFromUri(payload.mnemonic);
   let api = null;
   try {
-    api = await connectInferRpc(payload.rpc, 35_000);
+    api = await connectInferRpc(payload.rpc, 45_000);
     const res = await runDirectSession({
       api,
       signer: pair,
