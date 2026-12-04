@@ -16,8 +16,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v3.4";
-const SCRIPT_CHANGELOG = "默认开启代理推理防女巫 + 80条多主题随机Prompt池(大/小额各40条)";
+const SCRIPT_VERSION = "v3.5";
+const SCRIPT_CHANGELOG = "顶部看板新增历史累计推理成功(小/大)统计 + 默认开启代理推理 + 80条随机Prompt池";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -778,6 +778,7 @@ async function runMaster() {
       `已完成: ${C.green}${doneCount}/${totalWallets}${C.reset} | ` +
       `Voucher: ${C.green}${totalVouchers.toFixed(1)}${C.reset} | ` +
       `24h成: ${C.green}小${okSmall24h}/大${okLarge24h}${C.reset} | ` +
+      `总成: ${C.green}小${totalSmallSuccess}/大${totalLargeSuccess}${C.reset} | ` +
       `活跃IP: ${C.cyan}${activeIps}/${totalIps}${C.reset}` +
       (restingIps > 0 ? ` ${C.red}(休息${restingIps})${C.reset}` : "") +
       ` | 内存: ${C.dim}${memMb}MB${C.reset}` +
