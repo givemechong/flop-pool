@@ -16,8 +16,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v3.5";
-const SCRIPT_CHANGELOG = "顶部看板新增历史累计推理成功(小/大)统计 + 默认开启代理推理 + 80条随机Prompt池";
+const SCRIPT_VERSION = "v3.6";
+const SCRIPT_CHANGELOG = "新增矿工失败累计降权与指数级拉黑(防通道锁定) + 报价实时校验";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -1330,7 +1330,48 @@ async function runMaster() {
     });
 
   const minerBusyUntil = new Map(); // miner -> timestamp
+  const minerFailStats = new Map(); // miner -> { fails: number, lastFailAt: number, severeFails: number }
   const isMinerBusy = (miner) => (minerBusyUntil.get(miner) || 0) > Date.now();
+  const getMinerPenaltyScore = (miner) => {
+    const st = minerFailStats.get(miner);
+    if (!st) return 0;
+    const elapsedMin = (Date.now() - st.lastFailAt) / 60_000;
+    if (elapsedMin >= 120) {
+      minerFailStats.delete(miner);
+      return 0;
+    }
+    const decay = Math.floor(elapsedMin / 30);
+    const activeFails = Math.max(0, st.fails - decay);
+    const activeSevere = Math.max(0, st.severeFails - decay);
+    return activeFails * 10 + activeSevere * 25;
+  };
+  const recordMinerFailure = (miner, errText = "") => {
+    const nowTs = Date.now();
+    const prev = minerFailStats.get(miner) || { fails: 0, lastFailAt: nowTs, severeFails: 0 };
+    const elapsedMin = (nowTs - prev.lastFailAt) / 60_000;
+    const baseFails = elapsedMin >= 90 ? 0 : prev.fails;
+    const baseSevere = elapsedMin >= 90 ? 0 : prev.severeFails;
+    const isSevere = /timeout|timed out|expireForceOpen|channel|unsettled|acknowledgement|402|403/i.test(errText);
+    const fails = baseFails + 1;
+    const severeFails = baseSevere + (isSevere ? 1 : 0);
+    minerFailStats.set(miner, { fails, lastFailAt: nowTs, severeFails });
+    const coolMin = Math.min(60, (isSevere ? 15 : 8) * Math.pow(2, Math.min(3, fails - 1)));
+    minerBusyUntil.set(miner, nowTs + coolMin * 60 * 1000);
+    return { fails, severeFails, coolMin };
+  };
+  const recordMinerSuccess = (miner) => {
+    const st = minerFailStats.get(miner);
+    if (!st) return;
+    if (st.fails <= 1 && st.severeFails <= 1) {
+      minerFailStats.delete(miner);
+    } else {
+      minerFailStats.set(miner, {
+        fails: Math.max(0, st.fails - 1),
+        lastFailAt: st.lastFailAt,
+        severeFails: Math.max(0, st.severeFails - 1),
+      });
+    }
+  };
   let customMinersCache = { at: 0, list: [] };
   let remoteCustomMinersCache = { at: 0, list: [] };
   let remoteCustomMinersRefreshing = false;
@@ -1420,7 +1461,7 @@ async function runMaster() {
   async function hasLiveFlopMeshOffer(miner, spendFlop) {
     const t = Date.now();
     const cached = offerAvailabilityCache.get(miner);
-    if (cached && t - cached.at < 60_000) {
+    if (cached && t - cached.at < 15_000) {
       return cached.minEscrows.some((v) => v <= spendFlop);
     }
     const minEscrows = [];
@@ -1468,6 +1509,7 @@ async function runMaster() {
     }
     if (candidates.length === 0) return null;
     candidates.sort((a, b) =>
+      (getMinerPenaltyScore(a.pick.miner) - getMinerPenaltyScore(b.pick.miner)) ||
       (Number(a.pick.waiting || 0) - Number(b.pick.waiting || 0)) ||
       (Number(a.pick.in_progress || 0) - Number(b.pick.in_progress || 0))
     );
@@ -1481,7 +1523,10 @@ async function runMaster() {
   function pickFromCustomMiners(spendFlop) {
     const customCandidates = loadCustomMiners()
       .filter((m) => m.minFlop <= spendFlop && !isMinerBusy(m.miner) && (minerLocks.get(m.miner)?.size || 0) < m.maxConcurrency)
-      .sort((a, b) => (minerLocks.get(a.miner)?.size || 0) - (minerLocks.get(b.miner)?.size || 0));
+      .sort((a, b) =>
+        (getMinerPenaltyScore(a.miner) - getMinerPenaltyScore(b.miner)) ||
+        ((minerLocks.get(a.miner)?.size || 0) - (minerLocks.get(b.miner)?.size || 0))
+      );
     if (customCandidates.length === 0) return null;
     const m = customCandidates[0];
     return {
@@ -1514,6 +1559,7 @@ async function runMaster() {
         (minerLocks.get(m.miner)?.size || 0) < (m.offerOnly ? 1 : MAX_MINER_CONCURRENCY)
       )
       .sort((a, b) =>
+        (getMinerPenaltyScore(a.miner) - getMinerPenaltyScore(b.miner)) ||
         ((a.offerOnly ? 1 : 0) - (b.offerOnly ? 1 : 0)) ||
         (Number(a.in_progress || 0) - Number(b.in_progress || 0)) ||
         (Number(a.latencyMs || 9999) - Number(b.latencyMs || 9999))
@@ -1678,6 +1724,7 @@ async function runMaster() {
             ...(pick.maxDurationSeconds ? { maxDurationSeconds: pick.maxDurationSeconds } : {}),
           });
         }
+        recordMinerSuccess(pick.miner);
         masterLog(`${tag}${proxyTag}${srcTag} 推理结算成功! channelId=${res.channelId}`, true);
         await sleep(10_000);
         const finalInfo = await getOnChainFreeFlop(w.address);
@@ -1710,10 +1757,8 @@ async function runMaster() {
         scheduleRender();
       } catch (err) {
         const errText = formatErr(err);
-        if (/402|502|503|504|"busy"|congested|acknowledgement timed out|no live signed offer|no active calibration|SSL|UNEXPECTED_EOF|fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND/i.test(errText)) {
-          minerBusyUntil.set(pick.miner, Date.now() + 10 * 60 * 1000);
-        }
-        masterLog(`${tag}${proxyTag}${srcTag} 推理失败: ${errText}，复查余额...`, true);
+        const { fails, coolMin } = recordMinerFailure(pick.miner, errText);
+        masterLog(`${tag}${proxyTag}${srcTag} 推理失败(矿工累计失败${fails}次,拉黑${coolMin}m): ${errText}，复查余额...`, true);
         if (api) await api.disconnect().catch(() => {});
         await sleep(15_000);
         const latest = await getOnChainFreeFlop(w.address);

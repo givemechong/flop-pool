@@ -1,12 +1,12 @@
 {
-  "version": "v3.5",
+  "version": "v3.6",
   "urgency": "recommended",
-  "updatedAt": "2026-12-04T19:45:28+08:00",
-  "notes": "[建议更新/抽空重开] 顶部看板新增历史累计推理成功(小/大)统计 + 默认开启代理推理 + 80条随机Prompt池",
+  "updatedAt": "2026-12-05T00:37:47+08:00",
+  "notes": "[建议更新/抽空重开] 新增矿工失败累计降权与指数级拉黑(防通道锁定) + 报价实时校验",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "d341538553adf3d6e790e47b77a128105682dc07957de03ee7d3755c395d05d6",
-      "bytes": 102328
+      "sha256": "88aeee3908704cbedbe7de3295d151327f84cd7675673189af15ffdd3334e4ca",
+      "bytes": 104244
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
