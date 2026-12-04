@@ -16,8 +16,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v3.6";
-const SCRIPT_CHANGELOG = "水龙头排队上限 maxPending 调至 200";
+const SCRIPT_VERSION = "v3.5";
+const SCRIPT_CHANGELOG = "顶部看板新增历史累计推理成功(小/大)统计 + 默认开启代理推理 + 80条随机Prompt池";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -2069,7 +2069,7 @@ async function runMaster() {
     scheduleRender();
 
     async function claimOnceForWallet(w, initNonce) {
-      const maxPending = 200;
+      const maxPending = 100;
       let consecutiveErrors = 0;
       let nonceRetries = 0;
       let nonce = initNonce;

@@ -1,12 +1,12 @@
 {
-  "version": "v3.6",
+  "version": "v3.5",
   "urgency": "recommended",
-  "updatedAt": "2026-12-04T16:58:24+08:00",
-  "notes": "[建议更新/抽空重开] 水龙头排队上限 maxPending 调至 200",
+  "updatedAt": "2026-12-04T19:45:28+08:00",
+  "notes": "[建议更新/抽空重开] 顶部看板新增历史累计推理成功(小/大)统计 + 默认开启代理推理 + 80条随机Prompt池",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "63a5a19b8aa2a60e93013ddbe5b49f9c9db3250a42acda059059f7dba2e1c7f3",
-      "bytes": 102264
+      "sha256": "d341538553adf3d6e790e47b77a128105682dc07957de03ee7d3755c395d05d6",
+      "bytes": 102328
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
