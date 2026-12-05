@@ -1,12 +1,12 @@
 {
-  "version": "v3.6",
+  "version": "v3.7",
   "urgency": "recommended",
-  "updatedAt": "2026-12-05T13:54:35+08:00",
-  "notes": "[建议更新/抽空重开] 新增矿工失败累计降权与指数级拉黑(防通道锁定) + 报价实时校验",
+  "updatedAt": "2026-12-05T18:43:59+08:00",
+  "notes": "[建议更新/抽空重开] 矿工拉黑与降权统计移至右侧喜报栏 + 优化错误定位",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "88aeee3908704cbedbe7de3295d151327f84cd7675673189af15ffdd3334e4ca",
-      "bytes": 104244
+      "sha256": "ad1ae1a2144344db09b67555c335f3ad82d54f8666035f74e776d431d97450c0",
+      "bytes": 104658
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",

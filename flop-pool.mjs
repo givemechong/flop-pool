@@ -16,8 +16,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v3.6";
-const SCRIPT_CHANGELOG = "新增矿工失败累计降权与指数级拉黑(防通道锁定) + 报价实时校验";
+const SCRIPT_VERSION = "v3.7";
+const SCRIPT_CHANGELOG = "矿工拉黑与降权统计移至右侧喜报栏 + 优化错误定位";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -665,10 +665,14 @@ async function runMaster() {
   let ipDisplayMode = 0; // 0: 自动, 1: 隐藏出口IP(更紧凑), 2: 强制显示出口IP
   let leftWOffset = 0;
   const isRoutineLine = (l) => /水龙头繁忙|队列允许|暂不出手|暂无可用|池空待命|错峰避让/.test(l);
-  const isGoodNewsLine = (l) => /领水成功!|选中矿工|推理结算成功!|推理失败:|完成!|启动方案B|超时退款成功!|已导出对账单|推理网络已切换为|扫描完成:/.test(l);
+  const isGoodNewsLine = (l) => /领水成功!|选中矿工|推理结算成功!|推理失败|矿工降权|矿工拉黑|完成!|启动方案B|超时退款成功!|已导出对账单|推理网络已切换为|扫描完成:/.test(l);
+  const isBlacklistOrDemoteLine = (l) => /拉黑\d+m|降权|惩罚分/.test(l);
   const pushLog = (coloredLine, rawLine = "") => {
-    allLogs.push(coloredLine);
-    if (allLogs.length > 80) allLogs.shift();
+    const onlyRightSide = isBlacklistOrDemoteLine(rawLine);
+    if (!onlyRightSide) {
+      allLogs.push(coloredLine);
+      if (allLogs.length > 80) allLogs.shift();
+    }
     if (isGoodNewsLine(rawLine)) {
       goodNewsLogs.push(coloredLine);
       if (goodNewsLogs.length > 120) goodNewsLogs.shift();
@@ -1758,7 +1762,9 @@ async function runMaster() {
       } catch (err) {
         const errText = formatErr(err);
         const { fails, coolMin } = recordMinerFailure(pick.miner, errText);
+        const penaltyScore = getMinerPenaltyScore(pick.miner);
         masterLog(`${tag}${proxyTag}${srcTag} 推理失败(矿工累计失败${fails}次,拉黑${coolMin}m): ${errText}，复查余额...`, true);
+        masterLog(`矿工拉黑/降权: ${pick.miner} | 累计失败${fails}次 · 拉黑${coolMin}m · 降权分${penaltyScore} (${tag}${proxyTag}${srcTag})`, true);
         if (api) await api.disconnect().catch(() => {});
         await sleep(15_000);
         const latest = await getOnChainFreeFlop(w.address);
