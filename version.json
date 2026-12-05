@@ -1,7 +1,7 @@
 {
   "version": "v3.6",
   "urgency": "recommended",
-  "updatedAt": "2026-12-05T00:37:47+08:00",
+  "updatedAt": "2026-12-05T13:54:35+08:00",
   "notes": "[建议更新/抽空重开] 新增矿工失败累计降权与指数级拉黑(防通道锁定) + 报价实时校验",
   "files": {
     "flop-pool.mjs": {
