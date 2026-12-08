@@ -17,7 +17,7 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v3.8";
+const SCRIPT_VERSION = "v3.9";
 const SCRIPT_CHANGELOG = "智能硬件内存适配推理并发 + 全量官方小单矿工池与大单优先分道 + 顶部账号扫描与正在推理看板";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
@@ -1704,7 +1704,7 @@ async function runMaster() {
             via: "force",
             source: "",
             maxConcurrency: maxConc,
-            maxDurationSeconds: 500,
+            maxDurationSeconds: 1800,
           },
           model: best.model,
         };
@@ -1741,7 +1741,7 @@ async function runMaster() {
     );
     const best = candidates[0];
     return {
-      pick: { ...best.pick, via: "force", source: "", maxConcurrency: maxConc, maxDurationSeconds: 500 },
+      pick: { ...best.pick, via: "force", source: "", maxConcurrency: maxConc, maxDurationSeconds: 1800 },
       model: best.model,
     };
   }

@@ -1,12 +1,12 @@
 {
-  "version": "v3.8",
-  "urgency": "recommended",
-  "updatedAt": "2026-12-08T11:53:08+08:00",
-  "notes": "[建议更新/抽空重开] 智能硬件内存适配推理并发 + 解锁全量14+官方小单矿工与大单优先分道 + 顶部账号分类扫描与正在推理看板",
+  "version": "v3.9",
+  "urgency": "required",
+  "updatedAt": "2026-12-08T23:10:45+08:00",
+  "notes": "[必须更新] 修复官方矿工提高最低通道时长门槛导致的 min_duration 400 报错（maxDurationSeconds 从 500 提升至 1800）",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "b23370e6fb27d52862f4d5b139ab25d88991744b69fc43d98b7d8e36a551e7f3",
-      "bytes": 115880
+      "sha256": "cb82e10f4fa6e070048cae45dff08e49d0be8e3e097f41220d985b1f73320bb1",
+      "bytes": 115882
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
