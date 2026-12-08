@@ -1,7 +1,7 @@
 {
   "version": "v4.0",
   "urgency": "recommended",
-  "updatedAt": "2026-12-09T01:35:05+08:00",
+  "updatedAt": "2026-12-09T02:09:50+08:00",
   "notes": "大额推理独立亮洋红高亮 + 顶部近1h效率与矿工健康看板（替换冗余活跃IP行）",
   "files": {
     "flop-pool.mjs": {
@@ -13,8 +13,8 @@
       "bytes": 6721
     },
     "custom_miners.txt": {
-      "sha256": "3c569799b19cd04cfdd9e7e26efe5fcbdfac67ebf103b8e5b44c011c1c420870",
-      "bytes": 676
+      "sha256": "00fe089eb44796c39507ea65056717c3299017cc637ac3527606785dd2a882de",
+      "bytes": 1162
     }
   }
 }
