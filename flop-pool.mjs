@@ -17,8 +17,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v3.9";
-const SCRIPT_CHANGELOG = "智能硬件内存适配推理并发 + 全量官方小单矿工池与大单优先分道 + 顶部账号扫描与正在推理看板";
+const SCRIPT_VERSION = "v4.0";
+const SCRIPT_CHANGELOG = "大额推理独立亮洋红高亮 + 顶部近1h效率与矿工健康看板（替换冗余活跃IP行）";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -292,6 +292,7 @@ const C = {
   green: "\x1b[1;32m",
   yellow: "\x1b[1;33m",
   cyan: "\x1b[1;36m",
+  brightMagenta: "\x1b[95m",
   bold: "\x1b[1m",
 };
 
@@ -321,10 +322,14 @@ function formatErr(e, depth = 0) {
 }
 
 function colorizeLine(prefix, l) {
+  if (/触发 429|推理失败|异常|代理检测失败|进程退出|24h上限|休息 /.test(l)) return `${C.red}${prefix} ${l}${C.reset}`;
+  if (/\[大额\]/.test(l)) {
+    if (/推理结算成功!|完成!/.test(l)) return `${C.bold}${C.brightMagenta}${prefix} ${l}${C.reset}`;
+    if (/选中矿工/.test(l)) return `${C.brightMagenta}${prefix} ${l}${C.reset}`;
+  }
   if (/推理结算成功!|完成!|超时退款成功!|已导出对账单|扫描完成:/.test(l)) return `${C.green}${prefix} ${l}${C.reset}`;
   if (/领水成功!|代理连接成功!|启动方案B|推理网络已切换为/.test(l)) return `${C.cyan}${prefix} ${l}${C.reset}`;
   if (/选中矿工|换下一个号试探/.test(l)) return `${C.yellow}${prefix} ${l}${C.reset}`;
-  if (/触发 429|推理失败|异常|代理检测失败|进程退出|24h上限|休息 /.test(l)) return `${C.red}${prefix} ${l}${C.reset}`;
   if (/水龙头繁忙|队列允许|暂不出手|暂无可用|池空待命|错峰避让/.test(l)) return `${C.dim}${prefix} ${l}${C.reset}`;
   return `${prefix} ${l}`;
 }
@@ -793,6 +798,8 @@ async function runMaster() {
   );
 
   const inferenceSuccessEvents = []; // { ts: number, isLarge: boolean }
+  const inferenceFailEvents = []; // number[]
+  const faucetSuccessEvents = []; // number[]
   let totalSmallSuccess = 0;
   let totalLargeSuccess = 0;
   let sessionSmallSuccess = 0;
@@ -826,6 +833,34 @@ async function runMaster() {
     }
     return { small, large };
   };
+
+  const get1hEfficiencyStats = (nowTs = Date.now()) => {
+    const cutoff1h = nowTs - 3600 * 1000;
+    let small1h = 0;
+    let large1h = 0;
+    for (const ev of inferenceSuccessEvents) {
+      if (ev.ts >= cutoff1h) {
+        if (ev.isLarge) large1h++;
+        else small1h++;
+      }
+    }
+    while (inferenceFailEvents.length > 0 && inferenceFailEvents[0] < cutoff1h) {
+      inferenceFailEvents.shift();
+    }
+    while (faucetSuccessEvents.length > 0 && faucetSuccessEvents[0] < cutoff1h) {
+      faucetSuccessEvents.shift();
+    }
+    const fail1h = inferenceFailEvents.length;
+    const faucet1h = faucetSuccessEvents.length;
+    const total1h = small1h + large1h;
+    const attempts1h = total1h + fail1h;
+    const successRate1h = attempts1h > 0 ? Math.round((total1h / attempts1h) * 100) : null;
+    const elapsedHours = (nowTs - startedAt) / 3600_000;
+    const avgPerHour = elapsedHours >= (1 / 60) ? ((sessionSmallSuccess + sessionLargeSuccess) / elapsedHours).toFixed(1) : "--";
+    return { small1h, large1h, total1h, fail1h, faucet1h, successRate1h, avgPerHour };
+  };
+
+  let getMinerPoolHealth = () => ({ smallAvail: 0, smallBlack: 0, largeAvail: 0, largeBlack: 0 });
 
   let renderTimer = null;
   const renderScreen = () => {
@@ -984,22 +1019,21 @@ async function runMaster() {
           (startingIps > 0 ? ` | 启动中: ${C.dim}${startingIps}${C.reset}` : "") +
           ` | 异常: ${errIps > 0 ? C.red : C.dim}${errIps}${C.reset}`
         );
-        if (activeWorkers.length === 0) {
-          tableLines.push(`${C.dim}活跃IP: (当前暂无活跃领水IP，按 I 键切换活跃IP明细)${C.reset}`);
-          tableLines.push(`${C.dim}提示: 全量 ${totalIps} 条IP单进程安全隔离运行中，下方实时查看领水与推理喜报${C.reset}`);
-        } else {
-          const snippets = activeWorkers.slice(0, 8).map((s) => {
-            const idStr = `IP${String(s.wid).padStart(totalIps >= 1000 ? 4 : 3, "0")}`;
-            const wLbl = s.currentWalletLabel && s.currentWalletLabel !== "-" ? s.currentWalletLabel : "";
-            return `[${C.cyan}${idStr}${C.reset} ${C.yellow}${wLbl}${C.reset} ${s.ipStatus}]`;
-          });
-          tableLines.push(`活跃IP(1/2): ${snippets.slice(0, 4).join(" ")}`);
-          tableLines.push(
-            snippets.length > 4
-              ? `活跃IP(2/2): ${snippets.slice(4, 8).join(" ")}`
-              : `${C.dim}提示: 按 I 键可切换查看活跃IP详细列表，按 S 键导出全量 ${totalWallets} 号对账单${C.reset}`
-          );
-        }
+        const eff = get1hEfficiencyStats(nowTs);
+        const rateColor = eff.successRate1h === null ? C.dim : eff.successRate1h >= 80 ? C.green : eff.successRate1h >= 50 ? C.yellow : C.red;
+        const rateText = eff.successRate1h === null ? "--" : `${eff.successRate1h}%`;
+        tableLines.push(
+          `${C.cyan}近1h效率${C.reset}: 推理 ${C.green}${eff.total1h}号${C.reset}(小${eff.small1h}/${C.brightMagenta}大${eff.large1h}${C.reset}) | ` +
+          `领水 ${C.cyan}${eff.faucet1h}号${C.reset} | ` +
+          `成功率 ${rateColor}${rateText}${C.reset} | ` +
+          `本次均速 ${C.yellow}${eff.avgPerHour}号/h${C.reset}`
+        );
+        const mh = getMinerPoolHealth(nowTs);
+        tableLines.push(
+          `${C.cyan}矿工健康${C.reset}: 小单矿工 ${C.green}可用${mh.smallAvail}${C.reset}/${mh.smallBlack > 0 ? C.red : C.dim}拉黑${mh.smallBlack}${C.reset} | ` +
+          `大单矿工 ${C.brightMagenta}可用${mh.largeAvail}${C.reset}/${mh.largeBlack > 0 ? C.red : C.dim}拉黑${mh.largeBlack}${C.reset} | ` +
+          `通道锁定 ${lockedCount > 0 ? C.red : C.dim}${lockedCount}${C.reset}  ${C.dim}(按 I 看IP明细)${C.reset}`
+        );
         tableLines.push(`${C.bold}${"=".repeat(Math.min(cols - 1, 140))}${C.reset}`);
       } else {
         const maxRows = Math.min(18, Math.max(4, Math.floor(rows / 3)));
@@ -1540,6 +1574,36 @@ async function runMaster() {
   let flopMeshCache = { at: 0, list: [] };
   let officialMinersCache = { at: 0, rpc: "", list: [] };
 
+  getMinerPoolHealth = (nowTs = Date.now()) => {
+    const byMiner = new Map();
+    const lists = [
+      officialMinersCache.list,
+      flopMeshCache.list,
+      customMinersCache.list,
+      remoteCustomMinersCache.list,
+    ];
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const m of list) {
+        if (!m?.miner || byMiner.has(m.miner)) continue;
+        const minFlop = Number(m.minFlop ?? m.min_flop ?? m.price ?? 0);
+        byMiner.set(m.miner, minFlop >= 3.5);
+      }
+    }
+    let smallAvail = 0, smallBlack = 0, largeAvail = 0, largeBlack = 0;
+    for (const [miner, isLarge] of byMiner.entries()) {
+      const isBlack = (minerBusyUntil.get(miner) || 0) > nowTs;
+      if (isLarge) {
+        if (isBlack) largeBlack++;
+        else largeAvail++;
+      } else {
+        if (isBlack) smallBlack++;
+        else smallAvail++;
+      }
+    }
+    return { smallAvail, smallBlack, largeAvail, largeBlack };
+  };
+
   function parseCustomMinersText(text) {
     const list = [];
     for (const raw of String(text || "").split(/\r?\n/)) {
@@ -1928,7 +1992,9 @@ async function runMaster() {
       const prompt = pickRandomPrompt(spendFlop >= 3.5);
 
       const srcTag = pick.source ? `[${pick.source}]` : "";
-      masterLog(`${tag}${proxyTag}${srcTag} 选中矿工 ${pick.miner} (${model}, ${spendFlop} FLOP, ${maxTokens}t)，发起推理并结算...`, true);
+      const isLargeOrder = spendFlop >= 3.5;
+      const tierTag = isLargeOrder ? "[大额]" : "";
+      masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 选中矿工 ${pick.miner} (${model}, ${spendFlop} FLOP, ${maxTokens}t)，发起推理并结算...`, true);
       let api = null;
       try {
         let res;
@@ -1963,7 +2029,7 @@ async function runMaster() {
           });
         }
         recordMinerSuccess(pick.miner);
-        masterLog(`${tag}${proxyTag}${srcTag} 推理结算成功! channelId=${res.channelId}`, true);
+        masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 推理结算成功! channelId=${res.channelId}`, true);
         await sleep(4_000);
         const finalInfo = await getOnChainFreeFlop(w.address);
         syncWalletMetrics(w, finalInfo, false);
@@ -1978,7 +2044,7 @@ async function runMaster() {
           voucher: w.voucher,
         };
         savePoolState(poolState);
-        masterLog(`${tag}${proxyTag} 完成! 余额: ${finalInfo.free} FLOP | Agent Voucher: ${finalInfo.vouchers}`, true);
+        masterLog(`${tag}${proxyTag}${tierTag} 完成! 余额: ${finalInfo.free} FLOP | Agent Voucher: ${finalInfo.vouchers}`, true);
         const isLargeSuccess = spendFlop >= 3.5;
         inferenceSuccessEvents.push({ ts: Date.now(), isLarge: isLargeSuccess });
         if (isLargeSuccess) {
@@ -1996,8 +2062,9 @@ async function runMaster() {
       } catch (err) {
         const errText = formatErr(err);
         const { fails, coolMin } = recordMinerFailure(pick.miner, errText);
+        inferenceFailEvents.push(Date.now());
         const penaltyScore = getMinerPenaltyScore(pick.miner);
-        masterLog(`${tag}${proxyTag}${srcTag} 推理失败(矿工累计失败${fails}次,拉黑${coolMin}m): ${errText}，复查余额...`, true);
+        masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 推理失败(矿工累计失败${fails}次,拉黑${coolMin}m): ${errText}，复查余额...`, true);
         masterLog(`矿工拉黑/降权: ${pick.miner} | 累计失败${fails}次 · 拉黑${coolMin}m · 降权分${penaltyScore} (${tag}${proxyTag}${srcTag})`, true);
         if (api) await api.disconnect().catch(() => {});
         await sleep(15_000);
@@ -2644,6 +2711,7 @@ async function runMaster() {
           w.assignedWid = null;
           inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 20_000 });
           wState.claimedToday++;
+          faucetSuccessEvents.push(Date.now());
           wState.consecutiveIpFails = 0;
           wState.currentWalletLabel = "-";
           wState.ipStatus = `刚领#${w.idx}`;
