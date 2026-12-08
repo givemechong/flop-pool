@@ -1,7 +1,8 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { spawn } from "node:child_process";
+import { spawn, execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Dispatcher, ProxyAgent, setGlobalDispatcher, getGlobalDispatcher } from "undici";
 import { ApiPromise, WsProvider } from "@polkadot/api";
@@ -16,8 +17,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v3.7";
-const SCRIPT_CHANGELOG = "矿工拉黑与降权统计移至右侧喜报栏 + 优化错误定位";
+const SCRIPT_VERSION = "v3.8";
+const SCRIPT_CHANGELOG = "智能硬件内存适配推理并发 + 全量官方小单矿工池与大单优先分道 + 顶部账号扫描与正在推理看板";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -571,6 +572,7 @@ async function runMaster() {
       voucher: Number(saved.voucher || 0),
       free: Number(saved.free || 0),
       reserved: Number(saved.reserved || 0),
+      inferIsLarge: false,
     };
     const nowTs = Date.now();
     if (Number(saved.nextRunAt || 0) > nowTs) {
@@ -612,6 +614,7 @@ async function runMaster() {
     poolState[w.address] = {
       ...(poolState[w.address] || {}),
       free: w.free,
+      reserved: w.reserved,
       voucher: w.voucher,
     };
     if (persist) savePoolState(poolState);
@@ -640,12 +643,107 @@ async function runMaster() {
     });
   }
 
-  const maxTotalInferences = totalIps >= 500 ? 12 : MAX_TOTAL_INFERENCES;
-  const maxClaimConcurrency = totalIps >= 500 ? 25 : totalIps >= 100 ? 20 : Math.max(1, totalIps);
-  const claimGate = createSemaphore(maxClaimConcurrency);
-
   let inferViaProxy = process.env.INFER_VIA_PROXY !== "0";
   const busyInferIps = new Set();
+  const minerLocks = new Map(); // miner -> Set<walletIdx>
+  let activeInferCount = 0;
+  let voucherSyncRunning = false;
+  let chainScanDone = false;
+  let chainScanProgress = 0;
+
+  const sysTotalMemGB = os.totalmem() / 1073741824;
+  const sysCpuThreads = (typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus()?.length) || 4;
+  let sysAvailMemMB = Math.round(
+    (process.platform === "darwin"
+      ? Math.max(os.freemem(), os.totalmem() * 0.45 - process.memoryUsage().rss)
+      : os.freemem()) / (1024 * 1024)
+  );
+
+  const refreshAvailableMemory = () => {
+    try {
+      if (process.platform === "win32") {
+        sysAvailMemMB = Math.round(os.freemem() / (1024 * 1024));
+        return;
+      }
+      if (process.platform === "linux") {
+        try {
+          const meminfo = fs.readFileSync("/proc/meminfo", "utf8");
+          const m = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB/m);
+          if (m) {
+            sysAvailMemMB = Math.round(Number(m[1]) / 1024);
+            return;
+          }
+        } catch {}
+        sysAvailMemMB = Math.round(os.freemem() / (1024 * 1024));
+        return;
+      }
+      if (process.platform === "darwin") {
+        execFile("vm_stat", { timeout: 2_000 }, (err, stdout) => {
+          if (err || !stdout) {
+            sysAvailMemMB = Math.round(
+              Math.max(os.freemem(), os.totalmem() * 0.45 - process.memoryUsage().rss) / (1024 * 1024)
+            );
+            return;
+          }
+          const pageSizeMatch = stdout.match(/page size of (\d+) bytes/i);
+          const pageSize = pageSizeMatch ? Number(pageSizeMatch[1]) : 4096;
+          const grabPages = (label) => {
+            const m = stdout.match(new RegExp(`${label}:\\s+(\\d+)\\.`, "i"));
+            return m ? Number(m[1]) : 0;
+          };
+          const availPages =
+            grabPages("Pages free") +
+            grabPages("Pages inactive") +
+            grabPages("Pages speculative") +
+            grabPages("Pages purgeable");
+          if (availPages > 0) {
+            sysAvailMemMB = Math.round((availPages * pageSize) / (1024 * 1024));
+          }
+        });
+        return;
+      }
+      sysAvailMemMB = Math.round(os.freemem() / (1024 * 1024));
+    } catch {}
+  };
+
+  let manualInferCap = Number(process.env.MAX_INFER) > 0
+    ? Math.max(2, Math.min(48, Math.floor(Number(process.env.MAX_INFER))))
+    : null;
+
+  const computeAutoInferCap = () => {
+    const ramCap =
+      sysTotalMemGB < 4.5 ? 5 :
+      sysTotalMemGB < 6.5 ? 8 :
+      sysTotalMemGB < 10.0 ? 12 :
+      sysTotalMemGB < 18.0 ? 20 :
+      sysTotalMemGB < 36.0 ? 26 : 32;
+    const cpuCap =
+      sysCpuThreads <= 2 ? 6 :
+      sysCpuThreads <= 4 ? 12 :
+      sysCpuThreads <= 8 ? 20 :
+      sysCpuThreads <= 16 ? 28 : 32;
+    const ipCap = inferViaProxy
+      ? (totalIps <= 12 ? Math.max(2, Math.min(6, totalIps)) : Math.min(32, Math.max(6, Math.floor(totalIps * 0.4))))
+      : Math.min(16, Math.min(ramCap, cpuCap));
+    return Math.max(2, Math.min(ramCap, cpuCap, ipCap));
+  };
+
+  const getInferConcurrencyState = () => {
+    const hardIpMax = inferViaProxy ? Math.max(2, Math.min(48, totalIps)) : 24;
+    const targetCap = Math.min(hardIpMax, manualInferCap ?? computeAutoInferCap());
+    const reserveMB = sysTotalMemGB <= 8.5 ? 1024 : 1536;
+    const extraAffordable = Math.max(0, Math.floor((sysAvailMemMB - reserveMB) / 135));
+    const effectiveCap = Math.max(2, Math.min(targetCap, activeInferCount + extraAffordable));
+    return {
+      effectiveCap,
+      targetCap,
+      isMemThrottled: effectiveCap < targetCap,
+      isManual: manualInferCap !== null,
+    };
+  };
+
+  const maxClaimConcurrency = totalIps >= 500 ? 25 : totalIps >= 100 ? 20 : Math.max(1, totalIps);
+  const claimGate = createSemaphore(maxClaimConcurrency);
 
   const startedAt = Date.now();
   const formatUptime = (ms) => {
@@ -679,8 +777,6 @@ async function runMaster() {
     }
   };
 
-  const minerLocks = new Map(); // miner -> Set<walletIdx>
-  let activeInferCount = 0;
   let networkGasMultiplier = null; // number | null
   let gasRefreshing = false;
   let remoteLatestVersion = "";
@@ -738,17 +834,40 @@ async function runMaster() {
     const rows = process.stdout.rows || 36;
 
     let claimingCount = 0;
-    let fundedOrInferCount = 0;
+    let fundedCount = 0;
+    let inferringCount = 0;
+    let activeLargeInfers = 0;
     let lockedCount = 0;
     let doneCount = 0;
     let totalVouchers = 0;
+    let freshZeroCount = 0;
+    let claimedUninferredCount = 0;
+    let bigAccountCount = 0;
+    let bigWaitingCount = 0;
     for (const w of walletMap.values()) {
+      const freeBal = Number(w.free || 0);
+      const totalBal = freeBal + Number(w.reserved || 0);
+      const vBal = Number(w.voucher || 0);
       if (w.status === "claiming") claimingCount++;
-      else if (w.status === "funded" || w.status === "inferring") fundedOrInferCount++;
-      else if (w.status === "channel_locked") lockedCount++;
+      else if (w.status === "funded") fundedCount++;
+      else if (w.status === "inferring") {
+        inferringCount++;
+        if (w.inferIsLarge || freeBal >= 3.6) activeLargeInfers++;
+      } else if (w.status === "channel_locked") lockedCount++;
       else if (w.status === "cooling") doneCount++;
-      totalVouchers += Number(w.voucher || 0);
+      totalVouchers += vBal;
+
+      if (vBal > 0 || totalBal >= 3.6) {
+        bigAccountCount++;
+        if (freeBal >= 3.6 && w.status === "funded") bigWaitingCount++;
+      } else if (totalBal > 0.001) {
+        claimedUninferredCount++;
+      } else {
+        freshZeroCount++;
+      }
     }
+    const activeSmallInfers = Math.max(0, activeInferCount - activeLargeInfers);
+    const { effectiveCap, targetCap, isMemThrottled, isManual } = getInferConcurrencyState();
 
     let restingIps = 0;
     const nowTs = Date.now();
@@ -777,7 +896,8 @@ async function runMaster() {
     tableLines.push(
       `池内待领: ${C.cyan}${walletPool.length}${C.reset} | ` +
       `领水中: ${C.yellow}${claimingCount}${C.reset} | ` +
-      `待/推理中: ${C.yellow}${fundedOrInferCount}${C.reset} | ` +
+      `待推理: ${C.yellow}${fundedCount}${C.reset} | ` +
+      `正在推理: ${C.green}${activeInferCount}/${effectiveCap}${C.reset} | ` +
       `通道锁定: ${lockedCount > 0 ? C.red : C.dim}${lockedCount}${C.reset} | ` +
       `已完成: ${C.green}${doneCount}/${totalWallets}${C.reset} | ` +
       `Voucher: ${C.green}${totalVouchers.toFixed(1)}${C.reset} | ` +
@@ -788,7 +908,22 @@ async function runMaster() {
       ` | 内存: ${C.dim}${memMb}MB${C.reset}` +
       ` | Gas: ${gasStr}` +
       ` | 推理: ${inferViaProxy ? `${C.cyan}代理${C.reset}` : `${C.dim}直连${C.reset}`}` +
-      `  ${C.dim}(←/→调宽 · D切换 · P推理 · I列宽 · S导出)${C.reset}`
+      `  ${C.dim}(D日志 P代理 I视图 S导出)${C.reset}`
+    );
+    const scanLabel = chainScanDone ? "账号扫描" : `链上扫描(${chainScanProgress}/${totalWallets})`;
+    const availGBStr = (sysAvailMemMB / 1024).toFixed(1);
+    const inferModeTag = isMemThrottled
+      ? `${C.yellow}内存保护 ${targetCap}->${effectiveCap} · 余${availGBStr}G${C.reset}`
+      : isManual
+        ? `${C.cyan}手动上限${targetCap} · 余${availGBStr}G${C.reset}`
+        : `${C.green}智能适配 ${Math.round(sysTotalMemGB)}G/${sysCpuThreads}核 · 余${availGBStr}G${C.reset}`;
+    tableLines.push(
+      `${C.cyan}${scanLabel}${C.reset}: ` +
+      `0水全新号 ${C.cyan}${freshZeroCount}${C.reset} | ` +
+      `领水未推理 ${C.yellow}${claimedUninferredCount}${C.reset} | ` +
+      `大号 ${C.green}${bigAccountCount}${C.reset}` +
+      (bigWaitingCount > 0 ? `${C.green}(大单待推${bigWaitingCount})${C.reset}` : "") +
+      `  |  正在推理: ${C.green}${activeInferCount}/${effectiveCap}${C.reset}(小${activeSmallInfers}/大${activeLargeInfers}) [${inferModeTag}] ${C.dim}(+/-调并发 A自动)${C.reset}`
     );
 
     const colorStatus = (s) => {
@@ -920,7 +1055,7 @@ async function runMaster() {
         numCols = bestWithIp;
         showIp = true;
       } else if (bestWithIp >= 2) {
-        const rowsWithIp = Math.ceil(totalIps / bestWithIp) + 5;
+        const rowsWithIp = Math.ceil(totalIps / bestWithIp) + 6;
         if (rows - rowsWithIp < 12 && bestNoIp > bestWithIp) {
           numCols = bestNoIp;
           showIp = false;
@@ -1146,6 +1281,7 @@ async function runMaster() {
     let queued = 0, claiming = 0, funded = 0, inferring = 0, locked = 0, cooling = 0;
     let sumFree = 0, sumVoucher = 0;
     let largeVoucherWallets = 0, smallVoucherWallets = 0, zeroVoucherWallets = 0;
+    let freshZero = 0, claimedUninferred = 0, bigAcc = 0;
     for (const w of wallets) {
       if (w.status === "queued") queued++;
       else if (w.status === "claiming") claiming++;
@@ -1153,19 +1289,25 @@ async function runMaster() {
       else if (w.status === "inferring") inferring++;
       else if (w.status === "channel_locked") locked++;
       else if (w.status === "cooling") cooling++;
-      sumFree += Number(w.free || 0);
+      const freeBal = Number(w.free || 0);
+      const totalBal = freeBal + Number(w.reserved || 0);
+      sumFree += freeBal;
       const v = Number(w.voucher || 0);
       sumVoucher += v;
       if (v >= 3.5) largeVoucherWallets++;
       else if (v > 0) smallVoucherWallets++;
       else zeroVoucherWallets++;
+      if (v > 0 || totalBal >= 3.6) bigAcc++;
+      else if (totalBal > 0.001) claimedUninferred++;
+      else freshZero++;
     }
 
     const { small: okSmall24h, large: okLarge24h } = get24hSuccessCounts();
     const lines = [
       `FLOP 方案B ${SCRIPT_VERSION} · 收益对账单`,
       `导出时间: ${new Date().toLocaleString()}`,
-      `汇总: 总钱包 ${totalWallets} | 池内待领 ${queued} | 领水中 ${claiming} | 待推理 ${funded} | 推理中 ${inferring} | 通道锁定 ${locked} | 已完成 ${cooling}`,
+      `汇总: 总钱包 ${totalWallets} | 池内待领 ${queued} | 领水中 ${claiming} | 待推理 ${funded} | 正在推理 ${inferring} | 通道锁定 ${locked} | 已完成 ${cooling}`,
+      `账号分类扫描: 0水全新号 ${freshZero} 个 | 领水未推理 ${claimedUninferred} 个 | 大号(已解锁10水/大额) ${bigAcc} 个`,
       `总可用余额: ${sumFree.toFixed(4)} FLOP | 累计 Agent Voucher: ${sumVoucher.toFixed(1)}`,
       `24h推理成功: 小额 ${okSmall24h} 笔 / 大额 ${okLarge24h} 笔 | 本次启动成功: 小额 ${sessionSmallSuccess} 笔 / 大额 ${sessionLargeSuccess} 笔 | 历史总成功: 小额 ${totalSmallSuccess} 笔 / 大额 ${totalLargeSuccess} 笔`,
       `持分钱包分布: 大额号(>=3.5分) ${largeVoucherWallets} 个 | 小额号(0.1~3.4分) ${smallVoucherWallets} 个 | 0分号 ${zeroVoucherWallets} 个`,
@@ -1221,6 +1363,22 @@ async function runMaster() {
         renderScreen();
       } else if (key === "s" || key === "S") {
         exportStatsReport();
+      } else if (key === "+" || key === "=") {
+        const hardMax = inferViaProxy ? Math.max(2, Math.min(48, totalIps)) : 24;
+        manualInferCap = Math.min(hardMax, (manualInferCap ?? computeAutoInferCap()) + 2);
+        const msg = `[${now()}] 推理并发上限已调高至: ${manualInferCap} (按 A 键恢复智能适配)`;
+        pushLog(colorizeLine("[模式]", msg), msg);
+        renderScreen();
+      } else if (key === "-" || key === "_") {
+        manualInferCap = Math.max(2, (manualInferCap ?? computeAutoInferCap()) - 2);
+        const msg = `[${now()}] 推理并发上限已调低至: ${manualInferCap} (按 A 键恢复智能适配)`;
+        pushLog(colorizeLine("[模式]", msg), msg);
+        renderScreen();
+      } else if (key === "a" || key === "A") {
+        manualInferCap = null;
+        const msg = `[${now()}] 推理并发已恢复为智能硬件适配 (当前目标 ${computeAutoInferCap()} 并发)`;
+        pushLog(colorizeLine("[模式]", msg), msg);
+        renderScreen();
       } else if (key === "\x1b[D" || key === "[") {
         leftWOffset -= 6;
         renderScreen();
@@ -1282,7 +1440,7 @@ async function runMaster() {
     new Promise((resolve, reject) => {
       let settled = false;
       let errText = "";
-      const child = spawn(process.execPath, [selfPath], {
+      const child = spawn(process.execPath, ["--max-old-space-size=384", selfPath], {
         cwd: process.cwd(),
         env: {
           ...process.env,
@@ -1380,6 +1538,7 @@ async function runMaster() {
   let remoteCustomMinersCache = { at: 0, list: [] };
   let remoteCustomMinersRefreshing = false;
   let flopMeshCache = { at: 0, list: [] };
+  let officialMinersCache = { at: 0, rpc: "", list: [] };
 
   function parseCustomMinersText(text) {
     const list = [];
@@ -1488,10 +1647,72 @@ async function runMaster() {
     return minEscrows.some((v) => v <= spendFlop);
   }
 
+  async function fetchOfficialMinersList() {
+    const t = Date.now();
+    if (t - officialMinersCache.at < 10_000 && officialMinersCache.list.length > 0) {
+      return officialMinersCache;
+    }
+    try {
+      const resp = await fetch(`${PICKER_BASE}/api/miners`, { signal: AbortSignal.timeout(10_000) });
+      if (resp.ok) {
+        const json = await resp.json();
+        const data = Array.isArray(json?.data) ? json.data : [];
+        if (data.length > 0) {
+          officialMinersCache = { at: t, rpc: String(json?.rpc || ""), list: data };
+          return officialMinersCache;
+        }
+      }
+    } catch {}
+    return officialMinersCache;
+  }
+
   async function pickFromOfficial(spendFlop) {
+    const queryFlop = spendFlop < 3.5 ? Math.max(spendFlop, spendFlop >= 0.9 ? 0.9 : spendFlop) : spendFlop;
+    const maxConc = spendFlop < 3.5 ? 2 : MAX_MINER_CONCURRENCY;
+
+    // 优先使用 /api/miners 全量在线矿工列表（14+ 台官方小单矿工），均匀分散负载
+    const listCache = await fetchOfficialMinersList();
+    if (listCache.list.length > 0) {
+      const listCandidates = listCache.list
+        .filter((m) =>
+          m?.ready &&
+          m?.miner &&
+          m?.endpoint &&
+          m?.model &&
+          Number(m.minEscrowFlop) > 0 &&
+          Number(m.minEscrowFlop) <= queryFlop &&
+          (spendFlop >= 3.5 || Number(m.minEscrowFlop) <= 0.95) &&
+          !isMinerBusy(m.miner) &&
+          (minerLocks.get(m.miner)?.size || 0) < maxConc
+        )
+        .sort((a, b) =>
+          (getMinerPenaltyScore(a.miner) - getMinerPenaltyScore(b.miner)) ||
+          ((minerLocks.get(a.miner)?.size || 0) - (minerLocks.get(b.miner)?.size || 0)) ||
+          ((Number(a.waiting || 0) * 3 + Number(a.inProgress ?? a.in_progress ?? 0)) -
+           (Number(b.waiting || 0) * 3 + Number(b.inProgress ?? b.in_progress ?? 0)))
+        );
+      if (listCandidates.length > 0) {
+        const best = listCandidates[0];
+        return {
+          pick: {
+            miner: best.miner,
+            endpoint: best.endpoint,
+            model: best.model,
+            rpc: listCache.rpc || TESTNET.rpc,
+            in_progress: Number(best.inProgress ?? best.in_progress ?? 0),
+            waiting: Number(best.waiting || 0),
+            via: "force",
+            source: "",
+            maxConcurrency: maxConc,
+            maxDurationSeconds: 500,
+          },
+          model: best.model,
+        };
+      }
+    }
+
+    // 兜底：若 /api/miners 暂不可用，回退到 4 模型 /pick 接口
     const models = ["qwen/qwen3-4b", "qwen/qwen3-1.7b", "qwen/qwen3-8b", "qwen/qwen3-14b"];
-    const queryFlop = spendFlop < 3.5 ? 0.9 : spendFlop;
-    const maxConc = spendFlop < 3.5 ? 1 : MAX_MINER_CONCURRENCY;
     const results = await Promise.allSettled(
       models.map(async (m) => {
         const resp = await fetch(`${PICKER_BASE}/pick?model=${encodeURIComponent(m)}&flop=${queryFlop}`, {
@@ -1514,6 +1735,7 @@ async function runMaster() {
     if (candidates.length === 0) return null;
     candidates.sort((a, b) =>
       (getMinerPenaltyScore(a.pick.miner) - getMinerPenaltyScore(b.pick.miner)) ||
+      ((minerLocks.get(a.pick.miner)?.size || 0) - (minerLocks.get(b.pick.miner)?.size || 0)) ||
       (Number(a.pick.waiting || 0) - Number(b.pick.waiting || 0)) ||
       (Number(a.pick.in_progress || 0) - Number(b.pick.in_progress || 0))
     );
@@ -1602,7 +1824,7 @@ async function runMaster() {
     if (allowOfficialStarter) {
       const official = await pickFromOfficial(0.9);
       if (official) official.pick.overrideSpendFlop = 0.9;
-      if (official && Number(official.pick.in_progress || 0) <= 12) {
+      if (official && Number(official.pick.in_progress || 0) <= 25) {
         return official;
       }
       return pickFromCustomMiners(spendFlop)
@@ -1610,14 +1832,19 @@ async function runMaster() {
         || official;
     }
     return pickFromCustomMiners(spendFlop)
-      || (await pickFromFlopMesh(spendFlop));
+      || (await pickFromFlopMesh(spendFlop))
+      || (spendFlop >= 0.8 ? await pickFromOfficial(spendFlop) : null);
   }
+
+  const minerPickGate = createSemaphore(1);
 
   async function runInferenceTask(walletIdx) {
     const w = walletMap.get(walletIdx);
     if (!w) return;
     w.status = "inferring";
+    w.inferIsLarge = Number(w.free || 0) >= 3.6;
     activeInferCount++;
+    scheduleRender();
     const tag = `[号#${w.idx}]`;
     let acquiredMiner = null;
     let acquiredProxyWid = null;
@@ -1626,6 +1853,8 @@ async function runMaster() {
     try {
       const status = await getOnChainFreeFlop(w.address);
       syncWalletMetrics(w, status, true);
+      w.inferIsLarge = status.free >= 3.6;
+      scheduleRender();
 
       if (status.free < MIN_INFER_FLOP) {
         if (status.reserved >= 0.4 || (status.free > 0.001 && status.free < 0.4 && status.vouchers === 0)) {
@@ -1653,42 +1882,47 @@ async function runMaster() {
         ? Math.min(9.8, Math.floor((status.free - largeReserve) * 10) / 10)
         : Math.max(0.5, Math.min(0.9, Math.floor((status.free - smallReserve) * 100) / 100));
 
-      const picked = await pickMinerForSpend(baseSpendFlop, canHitOfficialStarter);
-      if (!picked) {
+      const alloc = await minerPickGate(async () => {
+        const picked = await pickMinerForSpend(baseSpendFlop, canHitOfficialStarter);
+        if (!picked) return { reason: "no_miner" };
+        const { pick, model } = picked;
+        const maxConc = pick.maxConcurrency || MAX_MINER_CONCURRENCY;
+        const mSet = minerLocks.get(pick.miner) || new Set();
+        if (mSet.size >= maxConc) return { reason: "miner_full", pick, maxConc };
+        const proxyState = inferViaProxy ? pickProxyForInference() : null;
+        if (inferViaProxy && !proxyState) return { reason: "no_proxy" };
+        mSet.add(w.idx);
+        minerLocks.set(pick.miner, mSet);
+        acquiredMiner = pick.miner;
+        if (proxyState) {
+          busyInferIps.add(proxyState.wid);
+          acquiredProxyWid = proxyState.wid;
+          proxyState.lastInferAt = Date.now();
+          proxyTag = `[借IP${String(proxyState.wid).padStart(2, "0")}]`;
+        }
+        return { reason: "ok", pick, model, proxyState };
+      });
+
+      if (alloc.reason === "no_miner") {
         w.status = "funded";
-        inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 5 * 60 * 1000 });
-        masterLog(`${tag} 暂无可用 ${baseSpendFlop} FLOP 矿工名额${!canHitOfficialStarter && status.free < 3.6 ? ` (当前Gas ${gasM.toFixed(1)}x，暂不强冲0.9官方单)` : ""}，5m 后复查`);
+        inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 2 * 60 * 1000 });
+        masterLog(`${tag} 暂无可用 ${baseSpendFlop} FLOP 矿工名额${!canHitOfficialStarter && status.free < 3.6 ? ` (当前Gas ${gasM.toFixed(1)}x，暂不强冲0.9官方单)` : ""}，2m 后复查`);
         return;
       }
-      const { pick, model } = picked;
-      const spendFlop = pick.overrideSpendFlop || baseSpendFlop;
-
-      const proxyState = inferViaProxy ? pickProxyForInference() : null;
-      if (inferViaProxy && !proxyState) {
+      if (alloc.reason === "no_proxy") {
         w.status = "funded";
         inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 30_000 });
         masterLog(`${tag} 暂无可用健康代理IP，30s 后重试推理（不直连）`);
         return;
       }
-
-      const maxConc = pick.maxConcurrency || MAX_MINER_CONCURRENCY;
-      const mSet = minerLocks.get(pick.miner) || new Set();
-      if (mSet.size >= maxConc) {
+      if (alloc.reason === "miner_full") {
         w.status = "funded";
-        inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 60_000 });
-        masterLog(`${tag} 矿工 ${pick.miner.slice(0, 10)}... 满${maxConc}并发，错峰避让 60s`);
+        inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 30_000 });
+        masterLog(`${tag} 矿工 ${alloc.pick.miner.slice(0, 10)}... 满${alloc.maxConc}并发，错峰避让 30s`);
         return;
       }
-      mSet.add(w.idx);
-      minerLocks.set(pick.miner, mSet);
-      acquiredMiner = pick.miner;
-
-      if (proxyState) {
-        busyInferIps.add(proxyState.wid);
-        acquiredProxyWid = proxyState.wid;
-        proxyState.lastInferAt = Date.now();
-        proxyTag = `[借IP${String(proxyState.wid).padStart(2, "0")}]`;
-      }
+      const { pick, model, proxyState } = alloc;
+      const spendFlop = pick.overrideSpendFlop || baseSpendFlop;
 
       const maxTokens = spendFlop >= 3.5 ? 512 : 128;
       const prompt = pickRandomPrompt(spendFlop >= 3.5);
@@ -1730,7 +1964,7 @@ async function runMaster() {
         }
         recordMinerSuccess(pick.miner);
         masterLog(`${tag}${proxyTag}${srcTag} 推理结算成功! channelId=${res.channelId}`, true);
-        await sleep(10_000);
+        await sleep(4_000);
         const finalInfo = await getOnChainFreeFlop(w.address);
         syncWalletMetrics(w, finalInfo, false);
         const nextRunAt = Date.now() + (24 * 3600 + 300) * 1000;
@@ -1790,6 +2024,7 @@ async function runMaster() {
       inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 120_000 });
       masterLog(`${tag}${proxyTag} 推理调度异常: ${e?.message || e}`);
     } finally {
+      w.inferIsLarge = false;
       if (acquiredMiner) minerLocks.get(acquiredMiner)?.delete(w.idx);
       if (acquiredProxyWid) busyInferIps.delete(acquiredProxyWid);
       activeInferCount--;
@@ -1797,7 +2032,6 @@ async function runMaster() {
     }
   }
 
-  let voucherSyncRunning = false;
   async function backgroundSyncAllVouchers() {
     if (voucherSyncRunning) return;
     voucherSyncRunning = true;
@@ -1839,9 +2073,12 @@ async function runMaster() {
               }
             }
           }
+          chainScanProgress = Math.min(wallets.length, offset + chunk.length);
+          scheduleRender();
           if (offset + 200 < wallets.length) await sleep(100);
         }
         rpcVoucherSynced = allVoucherChunksOk;
+        chainScanDone = true;
         savePoolState(poolState);
         scheduleRender();
       } catch {} finally {
@@ -1887,6 +2124,7 @@ async function runMaster() {
         }
         await sleep(1_200);
       }
+      chainScanDone = true;
       savePoolState(poolState);
       scheduleRender();
     } finally {
@@ -2036,17 +2274,31 @@ async function runMaster() {
     }
   }
 
+  refreshAvailableMemory();
+  setInterval(refreshAvailableMemory, 10_000);
+
   setInterval(() => {
-    if (activeInferCount >= maxTotalInferences || inferenceQueue.length === 0) return;
+    const { effectiveCap } = getInferConcurrencyState();
+    if (activeInferCount >= effectiveCap || inferenceQueue.length === 0) return;
     const nowTs = Date.now();
-    for (let i = 0; i < inferenceQueue.length && activeInferCount < maxTotalInferences; i++) {
-      if (inferenceQueue[i].readyAt <= nowTs) {
-        const item = inferenceQueue.splice(i, 1)[0];
-        i--;
-        runInferenceTask(item.walletIdx);
+    let launched = 0;
+    while (activeInferCount < effectiveCap && launched < 3 && inferenceQueue.length > 0) {
+      let pickIdx = -1;
+      for (let i = 0; i < inferenceQueue.length; i++) {
+        if (inferenceQueue[i].readyAt > nowTs) continue;
+        const w = walletMap.get(inferenceQueue[i].walletIdx);
+        if (Number(w?.free || 0) >= 3.6) {
+          pickIdx = i;
+          break;
+        }
+        if (pickIdx === -1) pickIdx = i;
       }
+      if (pickIdx === -1) break;
+      const item = inferenceQueue.splice(pickIdx, 1)[0];
+      launched++;
+      runInferenceTask(item.walletIdx);
     }
-  }, 5_000);
+  }, 1_500);
 
   setInterval(recycleCoolingWallets, 60_000);
   setInterval(renderScreen, 1_000);
@@ -2061,7 +2313,8 @@ async function runMaster() {
   setTimeout(() => rescueLockedChannels().catch(() => {}), 45_000);
   setInterval(() => rescueLockedChannels().catch(() => {}), 10 * 60 * 1000);
 
-  pushLog(`${C.cyan}[${now()}] 启动方案B · 动态钱包池 ${SCRIPT_VERSION} | IP数: ${totalIps} | 钱包池: ${walletPool.length} (总${totalWallets})${C.reset}`, "启动方案B");
+  const initConc = getInferConcurrencyState();
+  pushLog(`${C.cyan}[${now()}] 启动方案B · 动态钱包池 ${SCRIPT_VERSION} | IP数: ${totalIps} | 钱包池: ${walletPool.length} (总${totalWallets}) | 推理并发: ${initConc.effectiveCap} (智能适配 ${Math.round(sysTotalMemGB)}G/${sysCpuThreads}核)${C.reset}`, "启动方案B");
   pushLog(`${C.cyan}[${now()}] [${SCRIPT_VERSION}更新] ${SCRIPT_CHANGELOG}${C.reset}`, "启动方案B");
   renderScreen();
 
@@ -2381,7 +2634,11 @@ async function runMaster() {
         const claimRes = await claimOnceForWallet(w, poolState[w.address]?.nonce || null);
         if (claimRes.outcome === "accepted") {
           delete poolState[w.address]?.nonce;
-          poolState[w.address] = { ...(poolState[w.address] || {}), lastClaimAt: Date.now() };
+          const claimedAmt = Number(claimRes.amount || 0);
+          if (claimedAmt > 0) {
+            w.free = Number((Number(w.free || 0) + claimedAmt).toFixed(6));
+          }
+          poolState[w.address] = { ...(poolState[w.address] || {}), lastClaimAt: Date.now(), free: w.free };
           savePoolState(poolState);
           w.status = "funded";
           w.assignedWid = null;
