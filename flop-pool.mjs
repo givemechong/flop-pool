@@ -1167,11 +1167,20 @@ async function runMaster() {
 
     const logCapacity = Math.max(2, rows - tableLines.length - 3);
     const outLines = [...tableLines];
+    const hasNewVersion = Boolean(remoteLatestVersion && compareVersions(remoteLatestVersion, SCRIPT_VERSION) > 0);
+    const pinnedUpdateLine = hasNewVersion
+      ? `${C.bold}${urgencyMeta.color}[★ 新版本 ${remoteLatestVersion} · ${urgencyMeta.badge}] ${remoteLatestNotes || "有可用更新，重启脚本即可拉取"}${C.reset}`
+      : "";
+    const goodNewsCap = pinnedUpdateLine ? Math.max(1, logCapacity - 1) : logCapacity;
+    const goodNewsView = pinnedUpdateLine
+      ? [pinnedUpdateLine, ...goodNewsLogs.slice(-goodNewsCap)]
+      : goodNewsLogs.slice(-logCapacity);
+
     if (logMode === 2) {
       outLines.push(`${C.dim}--- 动态已隐藏 (按 D 键切换: 分栏 / 纯喜报 / 隐藏) ---${C.reset}`);
     } else if (logMode === 1) {
       outLines.push(`${C.green}--- 好消息喜报 (按 D 键切换: 隐藏 / 分栏) ---${C.reset}`);
-      for (const l of goodNewsLogs.slice(-logCapacity)) outLines.push(l);
+      for (const l of goodNewsView) outLines.push(l);
     } else if (cols >= 110) {
       const defaultLeft = Math.min(84, Math.floor((cols - 5) * 0.45));
       const leftW = Math.max(36, Math.min(cols - 40, defaultLeft + leftWOffset));
@@ -1181,14 +1190,14 @@ async function runMaster() {
         `${fitCell(`${C.dim}--- 实时动态 (←/→调宽 · D切换) ---${C.reset}`, leftW)}  |  ${C.green}--- 好消息喜报 (领水 / 推理 / 拿分) ---${C.reset}`
       );
       const leftSlice = allLogs.slice(-logCapacity);
-      const rightSlice = goodNewsLogs.slice(-logCapacity);
+      const rightSlice = goodNewsView;
       const rowCount = Math.max(leftSlice.length, rightSlice.length);
       for (let k = 0; k < rowCount; k++) {
         outLines.push(`${fitCell(leftSlice[k] || "", leftW)}  |  ${truncateAnsi(rightSlice[k] || "", rightW)}`);
       }
     } else {
       outLines.push(`${C.green}--- 好消息喜报 (按 D 键切换: 纯喜报 / 隐藏) ---${C.reset}`);
-      for (const l of goodNewsLogs.slice(-logCapacity)) outLines.push(l);
+      for (const l of goodNewsView) outLines.push(l);
     }
 
     const maxLines = Math.max(1, rows - 1);
@@ -1941,6 +1950,22 @@ async function runMaster() {
           poolState[w.address] = { ...(poolState[w.address] || {}), nextRunAt };
           savePoolState(poolState);
         }
+        scheduleRender();
+        return;
+      }
+
+      const isEstablishedLargeAccount =
+        Number(w.voucher || 0) > 0 ||
+        Number(status.vouchers || 0) > 0 ||
+        Boolean(poolState[w.address]?.lastDoneAt);
+
+      if (isEstablishedLargeAccount && status.free < 3.6) {
+        const nextRunAt = Date.now() + (24 * 3600 + 300) * 1000;
+        w.status = "cooling";
+        w.readyAt = nextRunAt;
+        poolState[w.address] = { ...(poolState[w.address] || {}), nextRunAt, free: w.free, voucher: w.voucher };
+        savePoolState(poolState);
+        masterLog(`${tag} 已是大号且可用余额 ${status.free} FLOP (<3.6)，跳过小单推理，转入冷却`);
         scheduleRender();
         return;
       }
