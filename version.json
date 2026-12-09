@@ -1,12 +1,12 @@
 {
-  "version": "v4.0",
+  "version": "v4.1",
   "urgency": "recommended",
-  "updatedAt": "2026-12-09T10:05:41+08:00",
-  "notes": "大额推理独立亮橙色高亮+★标识 + 顶部近1h效率与矿工健康看板（替换冗余活跃IP行）",
+  "updatedAt": "2026-12-09T13:13:23+08:00",
+  "notes": "大额推理☆/★亮橙色区分 + 矿工健康按接单能力统计 + 本次运行推理累计",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "c6a0ed2b89011e1fd9dcb1f768b86bb91b0671cf581b0a85c1cd300f3d77a85d",
-      "bytes": 118712
+      "sha256": "62d5679ea43c3e0c6cc3677c81d52a68cbf04c5f085e498220bce56322e8588d",
+      "bytes": 119147
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
