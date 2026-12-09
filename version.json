@@ -1,12 +1,12 @@
 {
-  "version": "v4.2",
+  "version": "v4.3",
   "urgency": "recommended",
-  "updatedAt": "2026-12-09T20:07:19+08:00",
-  "notes": "大小单提示词深度与maxTokens翻倍(1024t/256t) + 防自刷矿工过滤 + 高配自动并发默认56 + 喜报栏置顶新版说明",
+  "updatedAt": "2026-12-10T00:47:37+08:00",
+  "notes": "大单maxTokens调优至640t + 大单按模型参数(32B>14B>8B)降序加权并优先排除<=4B + 高配自动并发默认48",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "c31416eb3182b2f64f40aa21f11dd026ff3e07f1831637491019c70200b60fae",
-      "bytes": 136571
+      "sha256": "9a9d0200e696d857699c389aa834038edb76f431e8e40ecd25ee68276b8430ad",
+      "bytes": 138164
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",

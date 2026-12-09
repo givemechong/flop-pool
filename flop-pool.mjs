@@ -17,8 +17,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.2";
-const SCRIPT_CHANGELOG = "大小单提示词深度与maxTokens翻倍(1024t/256t) + 防自刷矿工过滤 + 高配自动并发默认56";
+const SCRIPT_VERSION = "v4.3";
+const SCRIPT_CHANGELOG = "大单maxTokens调优至640t + 大单按模型参数(32B>14B>8B)降序加权并优先排除<=4B + 高配自动并发默认48";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -722,15 +722,15 @@ async function runMaster() {
       sysTotalMemGB < 6.5 ? 8 :
       sysTotalMemGB < 10.0 ? 12 :
       sysTotalMemGB < 18.0 ? 20 :
-      sysTotalMemGB < 36.0 ? 48 : 56;
+      sysTotalMemGB < 36.0 ? 48 : 48;
     const cpuCap =
       sysCpuThreads <= 2 ? 6 :
       sysCpuThreads <= 4 ? 12 :
       sysCpuThreads <= 8 ? 20 :
       sysCpuThreads <= 16 ? 32 :
-      sysCpuThreads <= 32 ? 48 : 56;
+      sysCpuThreads <= 32 ? 48 : 48;
     const ipCap = inferViaProxy
-      ? (totalIps <= 12 ? Math.max(2, Math.min(6, totalIps)) : Math.min(56, Math.max(6, Math.floor(totalIps * 0.4))))
+      ? (totalIps <= 12 ? Math.max(2, Math.min(6, totalIps)) : Math.min(48, Math.max(6, Math.floor(totalIps * 0.4))))
       : Math.min(16, Math.min(ramCap, cpuCap));
     return Math.max(2, Math.min(ramCap, cpuCap, ipCap));
   };
@@ -1753,6 +1753,16 @@ async function runMaster() {
     return officialMinersCache;
   }
 
+  function getModelParamScore(modelName) {
+    const s = String(modelName || "").toLowerCase();
+    if (/32b|30b/.test(s)) return 32;
+    if (/14b/.test(s)) return 14;
+    if (/8b/.test(s)) return 8;
+    if (/4b/.test(s)) return 4;
+    if (/1\.7b|1\.5b/.test(s)) return 1.7;
+    return 5;
+  }
+
   async function pickFromOfficial(spendFlop) {
     const queryFlop = spendFlop < 3.5 ? Math.max(spendFlop, spendFlop >= 0.9 ? 0.9 : spendFlop) : spendFlop;
     const maxConc = spendFlop < 3.5 ? 2 : MAX_MINER_CONCURRENCY;
@@ -1772,15 +1782,20 @@ async function runMaster() {
           !isMinerBusy(m.miner) &&
           !isSelfOrPoolMiner(m.miner) &&
           (minerLocks.get(m.miner)?.size || 0) < maxConc
-        )
-        .sort((a, b) =>
-          (getMinerPenaltyScore(a.miner) - getMinerPenaltyScore(b.miner)) ||
-          ((minerLocks.get(a.miner)?.size || 0) - (minerLocks.get(b.miner)?.size || 0)) ||
-          ((Number(a.waiting || 0) * 3 + Number(a.inProgress ?? a.in_progress ?? 0)) -
-           (Number(b.waiting || 0) * 3 + Number(b.inProgress ?? b.in_progress ?? 0)))
         );
-      if (listCandidates.length > 0) {
-        const best = listCandidates[0];
+      const bigPreferred = spendFlop >= 3.5
+        ? listCandidates.filter((m) => getModelParamScore(m.model) > 4)
+        : listCandidates;
+      const officialPool = bigPreferred.length > 0 ? bigPreferred : listCandidates;
+      officialPool.sort((a, b) =>
+        (spendFlop >= 3.5 ? getModelParamScore(b.model) - getModelParamScore(a.model) : 0) ||
+        (getMinerPenaltyScore(a.miner) - getMinerPenaltyScore(b.miner)) ||
+        ((minerLocks.get(a.miner)?.size || 0) - (minerLocks.get(b.miner)?.size || 0)) ||
+        ((Number(a.waiting || 0) * 3 + Number(a.inProgress ?? a.in_progress ?? 0)) -
+         (Number(b.waiting || 0) * 3 + Number(b.inProgress ?? b.in_progress ?? 0)))
+      );
+      if (officialPool.length > 0) {
+        const best = officialPool[0];
         return {
           pick: {
             miner: best.miner,
@@ -1800,7 +1815,9 @@ async function runMaster() {
     }
 
     // 兜底：若 /api/miners 暂不可用，回退到 4 模型 /pick 接口
-    const models = ["qwen/qwen3-4b", "qwen/qwen3-1.7b", "qwen/qwen3-8b", "qwen/qwen3-14b"];
+    const models = spendFlop >= 3.5
+      ? ["qwen/qwen3-32b", "qwen/qwen3-14b", "qwen/qwen3-8b", "qwen/qwen3-4b"]
+      : ["qwen/qwen3-4b", "qwen/qwen3-8b", "qwen/qwen3-1.7b", "qwen/qwen3-14b"];
     const results = await Promise.allSettled(
       models.map(async (m) => {
         const resp = await fetch(`${PICKER_BASE}/pick?model=${encodeURIComponent(m)}&flop=${queryFlop}`, {
@@ -1822,13 +1839,18 @@ async function runMaster() {
       candidates.push({ pick, model });
     }
     if (candidates.length === 0) return null;
-    candidates.sort((a, b) =>
+    const bigPickPreferred = spendFlop >= 3.5
+      ? candidates.filter((c) => getModelParamScore(c.model) > 4)
+      : candidates;
+    const pickPool = bigPickPreferred.length > 0 ? bigPickPreferred : candidates;
+    pickPool.sort((a, b) =>
+      (spendFlop >= 3.5 ? getModelParamScore(b.model) - getModelParamScore(a.model) : 0) ||
       (getMinerPenaltyScore(a.pick.miner) - getMinerPenaltyScore(b.pick.miner)) ||
       ((minerLocks.get(a.pick.miner)?.size || 0) - (minerLocks.get(b.pick.miner)?.size || 0)) ||
       (Number(a.pick.waiting || 0) - Number(b.pick.waiting || 0)) ||
       (Number(a.pick.in_progress || 0) - Number(b.pick.in_progress || 0))
     );
-    const best = candidates[0];
+    const best = pickPool[0];
     return {
       pick: { ...best.pick, via: "force", source: "", maxConcurrency: maxConc, maxDurationSeconds: 1800 },
       model: best.model,
@@ -1836,9 +1858,14 @@ async function runMaster() {
   }
 
   function pickFromCustomMiners(spendFlop) {
-    const customCandidates = loadCustomMiners()
-      .filter((m) => m.minFlop <= spendFlop && !isMinerBusy(m.miner) && !isSelfOrPoolMiner(m.miner) && (minerLocks.get(m.miner)?.size || 0) < m.maxConcurrency)
+    const rawCustom = loadCustomMiners()
+      .filter((m) => m.minFlop <= spendFlop && !isMinerBusy(m.miner) && !isSelfOrPoolMiner(m.miner) && (minerLocks.get(m.miner)?.size || 0) < m.maxConcurrency);
+    const bigCustom = spendFlop >= 3.5
+      ? rawCustom.filter((m) => getModelParamScore(m.model) > 4)
+      : rawCustom;
+    const customCandidates = (bigCustom.length > 0 ? bigCustom : rawCustom)
       .sort((a, b) =>
+        (spendFlop >= 3.5 ? getModelParamScore(b.model) - getModelParamScore(a.model) : 0) ||
         (getMinerPenaltyScore(a.miner) - getMinerPenaltyScore(b.miner)) ||
         ((minerLocks.get(a.miner)?.size || 0) - (minerLocks.get(b.miner)?.size || 0))
       );
@@ -1860,7 +1887,7 @@ async function runMaster() {
 
   async function pickFromFlopMesh(spendFlop) {
     const meshList = await fetchFlopMeshMiners();
-    const meshCandidates = meshList
+    const rawMesh = meshList
       .filter((m) =>
         m?.ready &&
         !m?.gasPaused &&
@@ -1873,8 +1900,13 @@ async function runMaster() {
         !isMinerBusy(m.miner) &&
         !isSelfOrPoolMiner(m.miner) &&
         (minerLocks.get(m.miner)?.size || 0) < (m.offerOnly ? 1 : MAX_MINER_CONCURRENCY)
-      )
+      );
+    const bigMesh = spendFlop >= 3.5
+      ? rawMesh.filter((m) => getModelParamScore(m.model) > 4)
+      : rawMesh;
+    const meshCandidates = (bigMesh.length > 0 ? bigMesh : rawMesh)
       .sort((a, b) =>
+        (spendFlop >= 3.5 ? getModelParamScore(b.model) - getModelParamScore(a.model) : 0) ||
         (getMinerPenaltyScore(a.miner) - getMinerPenaltyScore(b.miner)) ||
         ((a.offerOnly ? 1 : 0) - (b.offerOnly ? 1 : 0)) ||
         (Number(a.in_progress || 0) - Number(b.in_progress || 0)) ||
@@ -2031,7 +2063,7 @@ async function runMaster() {
       const { pick, model, proxyState } = alloc;
       const spendFlop = pick.overrideSpendFlop || baseSpendFlop;
 
-      const maxTokens = spendFlop >= 3.5 ? 1024 : 256;
+      const maxTokens = spendFlop >= 3.5 ? 640 : 256;
       const prompt = pickRandomPrompt(spendFlop >= 3.5);
 
       const srcTag = pick.source ? `[${pick.source}]` : "";
