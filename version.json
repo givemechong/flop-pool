@@ -1,12 +1,12 @@
 {
-  "version": "v4.4",
+  "version": "v4.5",
   "urgency": "recommended",
   "updatedAt": "2026-12-10T02:33:16+08:00",
-  "notes": "小单禁止占用14B/32B大模型矿工槽位 + 修复tierTag未定义调度异常",
+  "notes": "每钱包固定1主+2备用专属IP分配，消除靠前IP过载与靠后IP闲置",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "165e767ea15783cb77465e489d45db506da0d48221bf197d1bffbdb655152053",
-      "bytes": 138439
+      "sha256": "3be7fda90cac1c3872c91212227e87c4024803d2631cd98074e452452b08becd",
+      "bytes": 138593
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",

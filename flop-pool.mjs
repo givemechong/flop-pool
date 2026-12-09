@@ -17,7 +17,7 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.4";
+const SCRIPT_VERSION = "v4.5";
 const SCRIPT_CHANGELOG = "小单禁止占用14B/32B大模型矿工槽位 + 修复tierTag未定义调度异常";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
@@ -1466,30 +1466,37 @@ async function runMaster() {
     scheduleRender();
   };
 
-  const pickProxyForInference = () => {
+  function getWalletProxyIndices(walletIndex, totalProxies) {
+    if (totalProxies <= 0) return [];
+    const base = ((walletIndex % totalProxies) + totalProxies) % totalProxies;
+    const step1 = Math.floor(totalProxies / 3);
+    const step2 = Math.floor((2 * totalProxies) / 3);
+    const candidates = [
+      base,
+      (base + step1) % totalProxies,
+      (base + step2) % totalProxies,
+    ];
+    return [...new Set(candidates)];
+  }
+
+  const pickProxyForInference = (walletIndex) => {
     const nowTs = Date.now();
-    const candidates = Array.from(workerStates.values()).filter(
-      (s) => s.proxyUrl && !busyInferIps.has(s.wid) && !/已退出/.test(s.ipStatus || "")
-    );
-    const restingHealthy = candidates
-      .filter((s) => s.restingUntil > nowTs && /24h|429|上限/i.test(s.restReason || ""))
-      .sort((a, b) => a.lastInferAt - b.lastInferAt);
-    if (restingHealthy.length > 0) return restingHealthy[0];
-
-    const idleHealthy = candidates
-      .filter((s) => s.restingUntil <= nowTs && /待命/.test(s.ipStatus || "") && s.consecutiveIpFails === 0)
-      .sort((a, b) => a.lastInferAt - b.lastInferAt);
-    if (idleHealthy.length > 0) return idleHealthy[0];
-
-    const activeHealthy = candidates
-      .filter(
-        (s) =>
-          s.restingUntil <= nowTs &&
-          s.consecutiveIpFails === 0 &&
-          !/异常|测速超时|休息|启动中/.test(s.ipStatus || "")
-      )
-      .sort((a, b) => a.lastInferAt - b.lastInferAt);
-    return activeHealthy[0] || null;
+    const indices = getWalletProxyIndices(walletIndex, totalIps);
+    for (const idx of indices) {
+      const s = workerStates.get(idx + 1);
+      if (!s || !s.proxyUrl || busyInferIps.has(s.wid) || /已退出/.test(s.ipStatus || "")) {
+        continue;
+      }
+      const isRestingHealthy = s.restingUntil > nowTs && /24h|429|上限/i.test(s.restReason || "");
+      const isActiveHealthy =
+        s.restingUntil <= nowTs &&
+        s.consecutiveIpFails === 0 &&
+        !/异常|测速超时|休息|启动中/.test(s.ipStatus || "");
+      if (isRestingHealthy || isActiveHealthy) {
+        return s;
+      }
+    }
+    return null;
   };
 
   const runProxiedInferenceInChild = (proxyUrl, payload, timeoutMs = 900_000) =>
@@ -2032,7 +2039,7 @@ async function runMaster() {
         const maxConc = pick.maxConcurrency || MAX_MINER_CONCURRENCY;
         const mSet = minerLocks.get(pick.miner) || new Set();
         if (mSet.size >= maxConc) return { reason: "miner_full", pick, maxConc };
-        const proxyState = inferViaProxy ? pickProxyForInference() : null;
+        const proxyState = inferViaProxy ? pickProxyForInference(Math.max(0, Number(w.idx || 1) - 1)) : null;
         if (inferViaProxy && !proxyState) return { reason: "no_proxy" };
         mSet.add(w.idx);
         minerLocks.set(pick.miner, mSet);
@@ -2055,7 +2062,7 @@ async function runMaster() {
       if (alloc.reason === "no_proxy") {
         w.status = "funded";
         inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 30_000 });
-        masterLog(`${tag} 暂无可用健康代理IP，30s 后重试推理（不直连）`);
+        masterLog(`${tag} 专属代理IP均忙碌或不可用，30s 后重试推理（不直连）`);
         return;
       }
       if (alloc.reason === "miner_full") {
