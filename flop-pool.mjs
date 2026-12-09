@@ -710,7 +710,7 @@ async function runMaster() {
   };
 
   let manualInferCap = Number(process.env.MAX_INFER) > 0
-    ? Math.max(2, Math.min(48, Math.floor(Number(process.env.MAX_INFER))))
+    ? Math.max(2, Math.min(96, Math.floor(Number(process.env.MAX_INFER))))
     : null;
 
   const computeAutoInferCap = () => {
@@ -732,7 +732,7 @@ async function runMaster() {
   };
 
   const getInferConcurrencyState = () => {
-    const hardIpMax = inferViaProxy ? Math.max(2, Math.min(48, totalIps)) : 24;
+    const hardIpMax = inferViaProxy ? Math.max(2, Math.min(96, totalIps)) : 24;
     const targetCap = Math.min(hardIpMax, manualInferCap ?? computeAutoInferCap());
     const reserveMB = sysTotalMemGB <= 8.5 ? 1024 : 1536;
     const extraAffordable = Math.max(0, Math.floor((sysAvailMemMB - reserveMB) / 135));
@@ -1407,7 +1407,7 @@ async function runMaster() {
       } else if (key === "s" || key === "S") {
         exportStatsReport();
       } else if (key === "+" || key === "=") {
-        const hardMax = inferViaProxy ? Math.max(2, Math.min(48, totalIps)) : 24;
+        const hardMax = inferViaProxy ? Math.max(2, Math.min(96, totalIps)) : 24;
         manualInferCap = Math.min(hardMax, (manualInferCap ?? computeAutoInferCap()) + 2);
         const msg = `[${now()}] 推理并发上限已调高至: ${manualInferCap} (按 A 键恢复智能适配)`;
         pushLog(colorizeLine("[模式]", msg), msg);

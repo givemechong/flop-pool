@@ -1,11 +1,11 @@
 {
   "version": "v4.1",
   "urgency": "recommended",
-  "updatedAt": "2026-12-09T13:13:23+08:00",
+  "updatedAt": "2026-12-09T16:15:28+08:00",
   "notes": "大额推理☆/★亮橙色区分 + 矿工健康按接单能力统计 + 本次运行推理累计",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "62d5679ea43c3e0c6cc3677c81d52a68cbf04c5f085e498220bce56322e8588d",
+      "sha256": "bfe848c8c9d0bbe4b6e80c408a388f0d3f79b201819bd84bc6237acc941908a3",
       "bytes": 119147
     },
     "patch-sdk.mjs": {
