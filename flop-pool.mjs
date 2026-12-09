@@ -17,8 +17,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.1";
-const SCRIPT_CHANGELOG = "大额推理☆/★亮橙色区分 + 矿工健康按接单能力统计 + 本次运行推理累计";
+const SCRIPT_VERSION = "v4.2";
+const SCRIPT_CHANGELOG = "大小单提示词深度与maxTokens翻倍(1024t/256t) + 防自刷矿工过滤 + 高配自动并发默认56";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -46,89 +46,89 @@ const MAX_TOTAL_INFERENCES = 6;
 const MIN_INFER_FLOP = 0.60;
 
 const LARGE_PROMPTS = [
-  "Provide a detailed, well-structured explanation of how TCP congestion control algorithms like CUBIC and BBR adapt to packet loss and latency. /no_think",
-  "Explain the step-by-step biochemical process of photosynthesis, covering both the light-dependent reactions and the Calvin cycle. /no_think",
-  "Describe how B-tree and LSM-tree storage engines work in modern databases, comparing their read, write, and compaction trade-offs. /no_think",
-  "Outline the engineering principles behind Roman aqueducts, including gradient control, inverted siphons, and water distribution systems. /no_think",
-  "Explain how lithium-ion batteries store and release energy, and detail the primary chemical mechanisms that cause capacity degradation over time. /no_think",
-  "Break down the mechanics of the bullwhip effect in global supply chains and describe practical strategies companies use to dampen demand amplification. /no_think",
-  "Provide a technical overview of HTTP/3 and the QUIC transport protocol, focusing on connection migration, multiplexed streams, and zero-RTT handshakes. /no_think",
-  "Explain how CRISPR-Cas9 gene editing locates target DNA sequences, induces double-strand breaks, and relies on cellular repair pathways. /no_think",
-  "Describe the stages of human sleep architecture, the role of circadian rhythms, and how REM and slow-wave sleep support memory consolidation. /no_think",
-  "Walk through how zero-knowledge succinct non-interactive arguments of knowledge (zk-SNARKs) enable verifiable computation without revealing private inputs. /no_think",
-  "Explain the physics of ocean thermohaline circulation and how shifts in salinity and temperature influence regional climate patterns. /no_think",
-  "Discuss the acoustic engineering principles used in concert hall design, including reverberation time, sound diffusion, and early lateral reflections. /no_think",
-  "Detail the major stages of an optimizing compiler pipeline, from lexical analysis and intermediate representation to register allocation. /no_think",
-  "Explain the causes of urban heat islands and compare mitigation approaches such as reflective roofs, urban forestry, and permeable pavements. /no_think",
-  "Describe the chemical transformations that occur during coffee roasting, including Maillard reactions, caramelization, and Strecker degradation. /no_think",
-  "Analyze how cognitive biases such as anchoring, loss aversion, and availability heuristic influence everyday financial decision-making. /no_think",
-  "Explain the fundamentals of satellite orbital mechanics, comparing low Earth orbit, medium Earth orbit, and geostationary transfer maneuvers. /no_think",
-  "Describe how the human adaptive immune system distinguishes self from non-self using T cells, B cells, antibodies, and immunological memory. /no_think",
-  "Explain how reverse osmosis desalination plants remove dissolved salts from seawater, including energy recovery devices and membrane fouling control. /no_think",
-  "Detail how modern CPU memory hierarchies use L1, L2, and L3 caches, cache coherence protocols, and prefetching to hide RAM latency. /no_think",
-  "Explain the mechanisms of plate tectonics, including subduction zones, mid-ocean ridges, and how mantle convection drives continental drift. /no_think",
-  "Describe how central banks use interest rates, open market operations, and reserve requirements to manage inflation and economic stability. /no_think",
-  "Explain the science of sourdough fermentation, highlighting the symbiotic relationship between wild yeasts and lactic acid bacteria. /no_think",
-  "Discuss the aerodynamics of modern wind turbine blades, including lift-to-drag ratios, pitch control, and the Betz limit. /no_think",
-  "Explain how optical fibers transmit high-speed data over long distances using total internal reflection, wavelength-division multiplexing, and erbium amplifiers. /no_think",
-  "Describe how air traffic control organizes airspace sectors, maintains vertical and horizontal separation, and coordinates instrument approaches. /no_think",
-  "Explain the principles of musical counterpoint and voice leading in Baroque composition, including consonance, dissonance, and cadence resolution. /no_think",
-  "Outline the ecological role of periodic low-intensity wildfires in forest ecosystems and how fire suppression alters fuel loads. /no_think",
-  "Explain how mRNA vaccines instruct human cells to produce viral antigens and trigger protective immunity without using live pathogens. /no_think",
-  "Describe how geothermal power plants extract subterranean heat using dry steam, flash steam, and binary cycle designs. /no_think",
-  "Explain the fundamentals of Raft consensus in distributed systems, covering leader election, log replication, and safety guarantees under partitions. /no_think",
-  "Discuss how soil microbiomes cycle nitrogen, phosphorus, and carbon, and why mycorrhizal fungi are vital for plant nutrient uptake. /no_think",
-  "Explain the physics of Doppler radar and how meteorologists interpret radial velocity and reflectivity to detect severe storms. /no_think",
-  "Describe the chemistry of ceramic glazes, including the roles of glass formers, fluxes, stabilizers, and kiln atmosphere on color. /no_think",
-  "Explain how container orchestration platforms schedule workloads, manage service discovery, and perform rolling updates without downtime. /no_think",
-  "Analyze the architectural innovations of Gothic cathedrals, including pointed arches, ribbed vaults, and flying buttresses. /no_think",
-  "Explain how coral polyps and zooxanthellae algae maintain a mutualistic relationship and what physiological stress triggers coral bleaching. /no_think",
-  "Describe the cryptographic building blocks of TLS 1.3, including ephemeral Diffie-Hellman key exchange, AEAD ciphers, and certificate verification. /no_think",
-  "Explain how hydroelectric pumped-storage facilities balance electrical grid demand and compare their efficiency with grid-scale battery storage. /no_think",
-  "Discuss how typographic choices such as x-height, kerning, line length, and contrast affect reading speed and visual comfort across screens and print. /no_think",
+  "In the context of high-throughput WAN data transfers over variable-latency links, provide a comprehensive technical analysis of TCP congestion control comparing CUBIC and BBR: (1) core control-loop principles (loss-based cwnd vs. BtlBw/RTprop pacing), (2) state machine and phase transitions, (3) edge cases under shallow buffers, Wi-Fi jitter, and competing loss-based flows, (4) fairness and latency-throughput trade-offs, and (5) real-world CDN/datacenter tuning practices. /no_think",
+  "From a bioenergetics and systems-biology perspective, detail the complete biochemical process of oxygenic photosynthesis: (1) light-dependent reactions across Photosystem II, cytochrome b6f, and Photosystem I, (2) chemiosmotic ATP synthesis and NADPH generation, (3) the three phases of the Calvin-Benson cycle (carboxylation, reduction, regeneration), (4) photorespiration trade-offs under heat/drought stress, and (5) C4 and CAM evolutionary adaptations. /no_think",
+  "Acting as a database storage engine architect, compare B-tree and LSM-tree engines for write-heavy vs. read-heavy OLTP workloads: (1) on-disk page/SSTable layouts and WAL recovery, (2) read, write, and space amplification mechanics, (3) compaction strategies (size-tiered vs. leveled) and tail-latency spikes, (4) concurrency control and range-scan trade-offs, and (5) production tuning examples (e.g., InnoDB vs. RocksDB). /no_think",
+  "Analyze the civil and hydraulic engineering principles behind Roman aqueducts: (1) surveying and maintaining sub-percent gravity gradients over tens of kilometers, (2) inverted siphons, header tanks, and pressure management across valleys, (3) settling basins, castella distribution hubs, and flow-rate regulation, (4) material choices (opus caementicium, terracotta, lead) and mineral scaling maintenance, and (5) lessons for modern gravity-fed water infrastructure. /no_think",
+  "Provide an electrochemistry-focused breakdown of lithium-ion batteries: (1) intercalation physics and ion transport across cathode, separator, and anode during charge/discharge, (2) SEI layer formation and electrolyte stability windows, (3) primary degradation pathways (lithium plating, cathode cracking, transition-metal dissolution), (4) thermal runaway kinetics and BMS trade-offs, and (5) fast-charging engineering mitigations in EV packs. /no_think",
+  "Analyze the bullwhip effect in multi-echelon global supply chains: (1) mathematical drivers of demand-variance amplification from retail to raw suppliers, (2) operational causes (order batching, price promotions, rationing gaming, lead-time delays), (3) inventory vs. stockout cost trade-offs, (4) information-sharing and VMI/EDLP countermeasures, and (5) a concrete implementation blueprint for a semiconductor or FMCG supply network. /no_think",
+  "Deliver a protocol-level deep dive into HTTP/3 and QUIC: (1) UDP encapsulation, packet-header encryption, and elimination of TCP head-of-line blocking, (2) stream multiplexing, flow control, and 0-RTT/1-RTT cryptographic handshake mechanics, (3) connection migration via Connection IDs across NAT rebinding, (4) edge cases with middlebox UDP throttling and CPU overhead, and (5) deployment strategies for mobile-first edge proxies. /no_think",
+  "Explain CRISPR-Cas9 genome editing at the molecular and cellular engineering level: (1) PAM recognition, R-loop formation, and HNH/RuvC nuclease cleavage mechanics, (2) NHEJ vs. HDR DNA-repair pathway competition and cell-cycle constraints, (3) off-target cleavage determinants and high-fidelity Cas9 variants, (4) delivery vector trade-offs (AAV, LNP, RNP), and (5) clinical manufacturing and quality-control considerations. /no_think",
+  "Examine human sleep architecture and circadian neurobiology: (1) two-process model (Process S adenosine pressure vs. Process C SCN melatonin rhythm), (2) electrophysiological signatures of N1, N2, N3 slow-wave, and REM stages, (3) synaptic homeostasis and hippocampal-neocortical memory consolidation, (4) consequences of sleep debt and circadian misalignment, and (5) evidence-based clinical interventions for shift-work disorder. /no_think",
+  "Provide a cryptographic systems analysis of zk-SNARKs: (1) arithmetization from general programs to R1CS/Plonkish constraints, (2) polynomial commitment schemes (KZG vs. IPA/FRI) and trusted-setup trade-offs, (3) prover vs. verifier asymptotic complexity and memory bottlenecks, (4) soundness, zero-knowledge, and recursion edge cases, and (5) practical engineering patterns in L2 rollups and private identity proofs. /no_think",
+  "Explain the physical oceanography of global thermohaline circulation (AMOC): (1) density-driven deep-water formation via surface cooling and brine rejection, (2) geostrophic balance, upwelling zones, and heat/carbon transport budgets, (3) freshwater-forcing tipping points and hysteresis behavior, (4) paleoclimate evidence and coupled-model uncertainty, and (5) regional impacts on European temperatures, monsoons, and sea-level anomalies. /no_think",
+  "Analyze concert hall acoustic engineering for symphonic performance: (1) early lateral reflections, interaural cross-correlation, and envelopment, (2) Sabine/Eyring reverberation time (RT60) modeling across frequency bands, (3) quadratic-residue diffusers, canopy reflectors, and bass-trap placement, (4) trade-offs between clarity (C80) and warmth in shoebox vs. vineyard geometries, and (5) measurable commissioning tests for a 2,000-seat hall. /no_think",
+  "Walk through an optimizing compiler backend pipeline for modern superscalar CPUs: (1) SSA-form IR construction, dominance frontiers, and peephole/GVN passes, (2) loop-invariant code motion, vectorization, and alias-analysis limits, (3) instruction selection via DAG/tree pattern matching, (4) graph-coloring vs. linear-scan register allocation and spilling trade-offs, and (5) ABI calling-convention and PGO deployment in LLVM-style toolchains. /no_think",
+  "Evaluate urban heat island (UHI) thermodynamics and mitigation engineering: (1) surface energy balance (albedo, thermal admittance, canyon geometry, anthropogenic heat), (2) boundary-layer inversion and nocturnal cooling deficits, (3) comparative efficacy of cool roofs, urban forestry evapotranspiration, and permeable pavements, (4) winter heating penalty and maintenance trade-offs, and (5) municipal zoning and sensor-network validation. /no_think",
+  "Detail the food-chemistry and thermodynamics of specialty coffee roasting: (1) endothermic drying phase, Maillard reaction pathways, and Strecker aldehyde formation, (2) caramelization vs. pyrolysis and exothermic first/second crack transitions, (3) heat-transfer balance (convection vs. conduction) and bean-density effects, (4) roast-defect edge cases (baking, tipping, scorching), and (5) RoR-curve profiling for consistent espresso extraction. /no_think",
+  "Analyze behavioral economics in retail and institutional financial decision-making: (1) prospect theory value function, loss aversion, and reference-point adaptation, (2) anchoring, availability heuristic, and disposition effect mechanisms, (3) market-level anomalies (momentum, overreaction, volatility clustering), (4) debiasing guardrails vs. paternalistic friction trade-offs, and (5) practical portfolio-rebalancing and IPS rules. /no_think",
+  "Explain orbital mechanics for Earth-observation and communications constellations: (1) Keplerian elements, vis-viva equation, and delta-v budgets, (2) Hohmann vs. bi-elliptic transfers and plane-change inclination costs, (3) LEO sun-synchronous, MEO navigation, and GEO station-keeping perturbations (J2, drag, solar radiation), (4) collision-avoidance and deorbiting trade-offs, and (5) constellation phasing for continuous global coverage. /no_think",
+  "Detail the cellular and molecular mechanisms of human adaptive immunity: (1) V(D)J recombination and central tolerance in thymus and bone marrow, (2) MHC-I/II antigen presentation and T-cell co-stimulation checkpoints, (3) B-cell germinal-center affinity maturation and class-switch recombination, (4) exhaustion, autoimmunity, and cytokine-storm edge cases, and (5) engineering applications in CAR-T and bispecific antibodies. /no_think",
+  "Analyze industrial seawater reverse osmosis (SWRO) desalination plants: (1) osmotic pressure thermodynamics and polyamide thin-film composite membrane transport, (2) pretreatment (DAF, ultrafiltration) to prevent biofouling and scaling, (3) isobaric energy-recovery devices (PX) and specific-energy-consumption limits, (4) brine-disposal environmental trade-offs, and (5) operational CIP cleaning schedules and membrane replacement economics. /no_think",
+  "Explain modern multicore CPU memory hierarchies: (1) L1/L2/L3 cache geometry, set-associativity, VIPT indexing, and TLB shootdowns, (2) MESI/MOESI cache-coherence protocols and false-sharing bottlenecks, (3) hardware prefetching, store buffers, and memory-ordering models (TSO vs. weak), (4) NUMA latency and bandwidth saturation trade-offs, and (5) lock-free data-structure alignment techniques in low-latency systems. /no_think",
+  "Provide a geodynamic analysis of plate tectonics: (1) mantle convection, slab pull, and ridge push driving forces, (2) subduction-zone dehydration melting, arc volcanism, and megathrust seismicity, (3) mid-ocean ridge seafloor spreading and magnetic striping, (4) continental collision, delamination, andWilson-cycle edge cases, and (5) GNSS/InSAR geodetic monitoring of strain accumulation. /no_think",
+  "Analyze central bank monetary policy transmission mechanisms: (1) policy-rate corridors (IORB, ON RRP) and open-market liquidity operations, (2) yield-curve expectations, credit-channel lending, and exchange-rate pass-through, (3) zero-lower-bound constraints, QE/QT balance-sheet mechanics, and fiscal dominance risks, (4) inflation-output gap trade-offs and Taylor-rule limits, and (5) real-world communication and forward-guidance execution. /no_think",
+  "Explain the microbiology and biochemistry of artisan sourdough fermentation: (1) symbiotic metabolism between wild yeasts (Saccharomyces/Kazachstania) and heterofermentative lactic acid bacteria, (2) maltose partitioning, lactic-to-acetic acid ratios, and phytase activation, (3) gluten network proteolysis vs. gas-retention rheology, (4) temperature, hydration, and inoculation-rate edge cases, and (5) bakery-scale starter maintenance protocols. /no_think",
+  "Analyze the aerodynamics and control of utility-scale horizontal-axis wind turbines: (1) blade-element momentum theory, lift-to-drag optimization, and tip-speed ratio, (2) Betz limit derivation and wake-expansion losses, (3) collective/individual pitch control and generator-torque regions, (4) aeroelastic flutter, icing, and array-wake turbulence trade-offs, and (5) LIDAR-assisted feedforward load-mitigation in offshore turbines. /no_think",
+  "Detail long-haul optical fiber communications engineering: (1) step-index vs. graded-index total internal reflection and modal/chromatic dispersion, (2) DWDM channel grids, coherent QAM modulation, and DSP equalization, (3) EDFA erbium-doped amplification, ASE noise figure, and nonlinear Kerr/SPM limits, (4) fiber-cut restoration and latency-vs-reach trade-offs, and (5) submarine repeatered link budgeting. /no_think",
+  "Explain modern air traffic control (ATC) airspace management: (1) sectorization (tower, TRACON, en-route ARTCC) and RVSM vertical/lateral separation minima, (2) radar/ADS-B surveillance fusion and conflict-probe algorithms, (3) ILS/RNP instrument approaches and wake-turbulence spacing, (4) convective-weather rerouting and ground-delay program trade-offs, and (5) CPDLC datalink and trajectory-based operations in congested hubs. /no_think",
+  "Analyze Baroque counterpoint and voice-leading architecture: (1) species counterpoint rules, contrary/oblique motion, and tritone/parallel-fifth avoidance, (2) fugal exposition (subject, tonal/real answer, countersubject) and stretto mechanics, (3) dissonance treatment (suspensions, passing tones, appoggiaturas) and cadence hierarchies, (4) invertible counterpoint and harmonic-rhythm trade-offs, and (5) analytical breakdown of a Bach-style four-voice fugue. /no_think",
+  "Examine wildfire ecology and forest-management trade-offs: (1) fire-regime triangles (fuel, weather, topography) and pyro-ecophysiology of serotinous conifers, (2) ladder-fuel accumulation under decades of total fire suppression, (3) prescribed-burn prescriptions, mechanical thinning, and smoke-shed constraints, (4) biodiversity vs. wildland-urban-interface (WUI) protection trade-offs, and (5) satellite active-fire monitoring and fuel-moisture modeling. /no_think",
+  "Explain mRNA-LNP vaccine platform engineering: (1) 5'-cap, UTR optimization, N1-methylpseudouridine modification, and poly(A) tail design, (2) ionizable-lipid LNP self-assembly, endosomal escape, and innate-immune reactogenicity, (3) ribosome translation, MHC presentation, and germinal-center B-cell durability, (4) cold-chain stability and variant-update speed trade-offs, and (5) scalable in-vitro transcription and tangential-flow purification. /no_think",
+  "Analyze geothermal power-plant thermodynamics: (1) dry-steam, single/double-flash, and organic Rankine binary-cycle architectures, (2) reservoir enthalpy, non-condensable gas handling, and silica/calcite scaling chemistry, (3) reinjection pressure-maintenance and induced-seismicity edge cases, (4) baseload capacity-factor vs. exploration-drilling risk trade-offs, and (5) Enhanced Geothermal Systems (EGS) hydraulic stimulation design. /no_think",
+  "Provide a distributed-systems deep dive into the Raft consensus algorithm: (1) leader election, randomized election timeouts, and split-vote recovery, (2) log-replication invariants, commit-index safety, and Log Matching property, (3) network-partition, asymmetric-link, and stale-leader linearizability edge cases, (4) joint-consensus membership changes and log-compaction snapshot trade-offs, and (5) production optimizations (PreVote, ReadIndex, batching) in etcd/TiKV. /no_think",
+  "Analyze soil microbiome biogeochemistry in agroecosystems: (1) nitrogen fixation, nitrification, denitrification, and phosphorus solubilization pathways, (2) arbuscular mycorrhizal fungal hyphal networks and carbon-for-nutrient trade, (3) rhizosphere exudate signaling and aggregate-carbon stabilization, (4) tillage, synthetic-fertilizer, and drought-stress disruption edge cases, and (5) cover-cropping and bio-inoculant field-trial design. /no_think",
+  "Explain dual-polarization Doppler weather radar physics: (1) pulse-repetition frequency (PRF), range-folding vs. Nyquist velocity ambiguity trade-offs, (2) reflectivity (Z), radial velocity (V), spectrum width, and ZDR/KDP hydrometeor classification, (3) mesocyclone rotational couplets, hook echoes, and tornado debris signatures, (4) beam-blockage, bright-band, and ground-clutter edge cases, and (5) phased-array radar scanning for rapid severe-storm warnings. /no_think",
+  "Detail high-fire ceramic glaze chemistry and kiln-atmosphere engineering: (1) Seger unity molecular formula (silica glass-formers, alumina stabilizers, alkali/alkaline-earth fluxes), (2) eutectic melting behavior and thermal-expansion crazing/shivering control, (3) oxidation vs. reduction firing effects on iron, copper, and cobalt chromophores, (4) crawling, pinholing, and devitrification edge cases, and (5) cone-pack and pyrometer firing-schedule design. /no_think",
+  "Analyze Kubernetes-style container orchestration internals: (1) control-plane reconciliation loops (API server, etcd watch, scheduler filtering/scoring), (2) Linux cgroups v2, namespaces, and overlayfs runtime isolation, (3) CNI packet-forwarding, kube-proxy/eBPF service discovery, and readiness-probe rolling updates, (4) thundering-herd, OOM-kill, and split-brain edge cases, and (5) multi-zone PDB/HPA autoscaling in production clusters. /no_think",
+  "Examine Gothic cathedral structural engineering: (1) load-path mechanics of pointed arches vs. semicircular Romanesque arches, (2) quadripartite/sexpartite ribbed vaults concentrating thrust onto piers, (3) flying buttress geometry, pinnacle dead-load stabilization, and wind-load resistance, (4) mortar-curing creep, foundation-settlement, and clerestory-glazing trade-offs, and (5) laser-scan structural-health monitoring in historic preservation. /no_think",
+  "Analyze coral-holobiont physiology and bleaching dynamics: (1) dinoflagellate (Symbiodiniaceae) photosynthate translocation and host nitrogen-limitation control, (2) thermal/irradiance photoinhibition, ROS accumulation, and symbiont expulsion cascade, (3) ocean acidification impacts on aragonite saturation and calcification energetics, (4) heat-tolerant clade shuffling vs. growth-rate trade-offs, and (5) reef-restoration microfragmentation and shading trials. /no_think",
+  "Provide a cryptographic and performance breakdown of TLS 1.3: (1) ephemeral ECDHE key exchange, HKDF key-schedule derivation, and elimination of static RSA, (2) AEAD cipher suites (AES-GCM, ChaCha20-Poly1305) and record-layer nonce construction, (3) 1-RTT handshake, PSK 0-RTT replay-attack risks, and encrypted server certificates, (4) downgrade-protection sentinels and middlebox-compatibility trade-offs, and (5) session-ticket rotation in global load balancers. /no_think",
+  "Compare pumped-storage hydroelectricity (PSH) and grid-scale LFP battery energy storage (BESS): (1) round-trip efficiency, ramp-rate response, and synchronous inertia mechanics, (2) capital-cost scaling, reservoir siting, and 4-hour vs. 12-hour duration economics, (3) evaporation, cavitation, and battery-degradation/thermal-management edge cases, (4) black-start capability and frequency-regulation revenue stacking, and (5) hybrid hydro-BESS dispatch optimization. /no_think",
+  "Analyze evidence-based typography and legibility engineering across print and HiDPI screens: (1) saccadic eye-movement mechanics, parafoveal preview, and x-height/counter-form recognition, (2) kerning, tracking, measure (characters per line), and leading-ratio optimization, (3) subpixel rendering, font-hinting, and variable-font optical sizing, (4) dark-mode halation, dyslexia-friendly spacing, and WCAG contrast trade-offs, and (5) design-system token standardization. /no_think",
 ];
 
 const SMALL_PROMPTS = [
-  "Explain how DNS resolution translates a domain name into an IP address in one clear paragraph. /no_think",
-  "Summarize the difference between symmetric and asymmetric encryption in a concise paragraph. /no_think",
-  "Explain why the sky appears blue during the day and reddish at sunset in a clear paragraph. /no_think",
-  "Describe how a relational database index speeds up query lookups in one concise paragraph. /no_think",
-  "Explain the basic principle of compound interest and why compounding frequency matters in a short paragraph. /no_think",
-  "Summarize how a heat pump moves thermal energy to heat or cool a building in one clear paragraph. /no_think",
-  "Explain the difference between HTTP GET and POST requests in a concise paragraph. /no_think",
-  "Describe how vaccine herd immunity protects vulnerable populations in one clear paragraph. /no_think",
-  "Explain what causes ocean tides and why spring tides are stronger than neap tides in a short paragraph. /no_think",
-  "Summarize the role of mitochondria in cellular energy production in one concise paragraph. /no_think",
-  "Explain how garbage collection works in managed programming languages in a clear paragraph. /no_think",
-  "Describe why airplanes generate lift as air flows over curved wings in one short paragraph. /no_think",
-  "Explain the concept of opportunity cost in economics using an everyday example in a concise paragraph. /no_think",
-  "Summarize how public-key digital signatures verify message authenticity in one clear paragraph. /no_think",
-  "Explain why salt lowers the freezing point of water on icy roads in a short paragraph. /no_think",
-  "Describe the difference between RAM and non-volatile SSD storage in one concise paragraph. /no_think",
-  "Explain how greenhouse gases trap heat in Earth's atmosphere in a clear paragraph. /no_think",
-  "Summarize what a content delivery network (CDN) does to reduce website latency in one short paragraph. /no_think",
-  "Explain how yeast causes bread dough to rise during proofing and baking in a concise paragraph. /no_think",
-  "Describe the purpose of unit testing versus integration testing in software development in one clear paragraph. /no_think",
-  "Explain how GPS satellites determine a receiver's position using trilateration in a short paragraph. /no_think",
-  "Summarize the difference between weather and climate in one concise paragraph. /no_think",
-  "Explain how a hash function produces fixed-size digests and why collisions are undesirable in a clear paragraph. /no_think",
-  "Describe how noise-canceling headphones use destructive interference to reduce ambient sound in one short paragraph. /no_think",
-  "Explain the role of chlorophyll in plant leaves and why leaves change color in autumn in a concise paragraph. /no_think",
-  "Summarize how load balancers distribute incoming traffic across multiple backend servers in one clear paragraph. /no_think",
-  "Explain why astronauts experience weightlessness in orbit even though gravity is still strong there in a short paragraph. /no_think",
-  "Describe how pasteurization extends the shelf life of milk without boiling it in one concise paragraph. /no_think",
-  "Explain the difference between concurrency and parallelism in computing in a clear paragraph. /no_think",
-  "Summarize how earthquakes generate primary (P) and secondary (S) seismic waves in one short paragraph. /no_think",
-  "Explain what inflation measures and how a consumer price index tracks it in a concise paragraph. /no_think",
-  "Describe how solar photovoltaic panels convert sunlight directly into electrical current in one clear paragraph. /no_think",
-  "Explain why stainless steel resists rust better than ordinary carbon steel in a short paragraph. /no_think",
-  "Summarize how two-factor authentication improves account security beyond passwords in one concise paragraph. /no_think",
-  "Explain how bees pollinate flowering plants and why pollination supports agriculture in a clear paragraph. /no_think",
-  "Describe how a thermostat uses negative feedback to keep room temperature steady in one short paragraph. /no_think",
-  "Explain the difference between lossless and lossy data compression in a concise paragraph. /no_think",
-  "Summarize how coral reefs protect coastlines from storm surges and erosion in one clear paragraph. /no_think",
-  "Explain how capillary action allows water to travel upward through narrow plant stems in a short paragraph. /no_think",
-  "Describe the role of a reverse proxy in modern web infrastructure in one concise paragraph. /no_think",
+  "Explain how DNS resolution translates a domain name into an IP address, covering: (1) recursive resolver vs. root/TLD/authoritative queries, and (2) how TTL caching reduces lookup latency. /no_think",
+  "Compare symmetric and asymmetric encryption by explaining: (1) how key sharing differs between AES and RSA/ECC, and (2) why real protocols combine both in hybrid handshakes. /no_think",
+  "Explain why the sky appears blue at midday and reddish at sunset, covering: (1) Rayleigh scattering dependence on wavelength, and (2) how atmospheric path length changes at low solar angles. /no_think",
+  "Describe how a relational database B-tree index accelerates queries, covering: (1) balanced tree traversal vs. full table scan, and (2) the write-amplification trade-off on INSERT/UPDATE. /no_think",
+  "Explain compound interest and compounding frequency by detailing: (1) how interest-on-interest creates exponential growth, and (2) why daily vs. annual compounding changes the effective yield. /no_think",
+  "Summarize how a heat pump heats and cools a building, covering: (1) refrigerant phase-change heat absorption/rejection, and (2) why COP exceeds 100% efficiency compared to resistive heaters. /no_think",
+  "Compare HTTP GET and POST requests by explaining: (1) idempotency, caching, and parameter placement, and (2) when each method is appropriate in RESTful APIs. /no_think",
+  "Describe how vaccine herd immunity protects a community, covering: (1) interruption of transmission chains via the R0 threshold, and (2) why immunocompromised individuals depend on high coverage. /no_think",
+  "Explain ocean tides by covering: (1) lunar/solar gravitational gradients and Earth's rotation, and (2) why spring tides exceed neap tides during syzygy vs. quadrature. /no_think",
+  "Summarize mitochondrial energy production by explaining: (1) the electron transport chain and proton gradient, and (2) how ATP synthase converts that gradient into cellular ATP. /no_think",
+  "Explain automatic garbage collection in managed languages, covering: (1) reachability tracing from GC roots, and (2) the throughput vs. stop-the-world pause-time trade-off. /no_think",
+  "Describe how aircraft wings generate lift, covering: (1) angle-of-attack airflow deflection and pressure differential, and (2) why exceeding the critical angle triggers an aerodynamic stall. /no_think",
+  "Explain opportunity cost in economics by detailing: (1) the value of the next-best forgone alternative, and (2) a concrete example comparing capital allocation or time-use choices. /no_think",
+  "Summarize how public-key digital signatures work, covering: (1) hashing and signing with a private key, and (2) how anyone verifies integrity and non-repudiation with the public key. /no_think",
+  "Explain why road salt melts ice, covering: (1) freezing-point depression via solute disruption of crystal formation, and (2) why sodium chloride loses effectiveness in extreme sub-zero cold. /no_think",
+  "Compare RAM and NVMe SSD storage by explaining: (1) volatility, latency, and cell physics (DRAM capacitors vs. NAND floating gates), and (2) why operating systems use both in a hierarchy. /no_think",
+  "Explain the atmospheric greenhouse effect, covering: (1) transparency to incoming shortwave sunlight vs. absorption of outgoing longwave infrared, and (2) radiative re-emission warming the surface. /no_think",
+  "Summarize how a Content Delivery Network (CDN) speeds up websites, covering: (1) geographic edge caching and Anycast routing, and (2) origin-server offload during traffic spikes. /no_think",
+  "Explain how yeast leavens bread dough, covering: (1) anaerobic fermentation converting sugars into CO2 and ethanol, and (2) how the elastic gluten network traps gas bubbles during proofing. /no_think",
+  "Compare unit testing and integration testing by explaining: (1) isolation with mocks vs. verifying real component boundaries, and (2) how both fit into the testing pyramid. /no_think",
+  "Explain how GPS determines position, covering: (1) time-of-flight ranging from at least four satellites, and (2) why a fourth satellite is required to solve receiver clock bias. /no_think",
+  "Contrast weather and climate by explaining: (1) short-term atmospheric state vs. 30-year statistical distributions, and (2) why chaotic weather limits 14-day forecasts while climate trends remain predictable. /no_think",
+  "Explain cryptographic hash functions by covering: (1) deterministic fixed-length digests and avalanche effect, and (2) why collision resistance is critical for data integrity. /no_think",
+  "Describe how active noise-canceling headphones work, covering: (1) external microphones sampling ambient waves, and (2) phase-inverted speaker output creating destructive interference. /no_think",
+  "Explain leaf color changes in autumn, covering: (1) chlorophyll's role in light absorption and its breakdown as days shorten, and (2) why underlying carotenoids and newly formed anthocyanins become visible. /no_think",
+  "Summarize how load balancers distribute backend traffic, covering: (1) algorithms like round-robin and least-connections, and (2) how health checks automatically isolate failed instances. /no_think",
+  "Explain why astronauts float in low Earth orbit, covering: (1) why Earth's gravity is still ~90% as strong at ISS altitude, and (2) how continuous tangential free-fall creates weightlessness. /no_think",
+  "Describe milk pasteurization by explaining: (1) targeted heat-time curves (HTST) that inactivate pathogens, and (2) why it preserves flavor and nutrients better than ultra-high-temperature boiling. /no_think",
+  "Compare concurrency and parallelism in computing, covering: (1) interleaving multiple tasks on one core vs. simultaneous execution on multiple cores, and (2) a practical I/O-bound vs. CPU-bound example. /no_think",
+  "Summarize P-waves and S-waves in earthquakes, covering: (1) compressional vs. shear wave propagation speeds, and (2) how arrival-time differences let seismologists triangulate the epicenter. /no_think",
+  "Explain inflation and the Consumer Price Index (CPI), covering: (1) sustained erosion of purchasing power across a basket of goods, and (2) why basket weighting and substitution bias matter. /no_think",
+  "Describe how solar PV panels generate electricity, covering: (1) photon excitation of electron-hole pairs across a silicon p-n junction, and (2) why an inverter is needed for AC grid integration. /no_think",
+  "Explain why stainless steel resists corrosion, covering: (1) chromium alloying forming a self-healing passive Cr2O3 oxide film, and (2) why chloride-rich environments can still cause pitting. /no_think",
+  "Summarize how two-factor authentication (2FA) hardens accounts, covering: (1) combining knowledge (password) with possession (TOTP/FIDO2), and (2) why hardware security keys resist phishing better than SMS. /no_think",
+  "Explain bee pollination and agricultural yield, covering: (1) pollen transfer between anthers and stigmas during nectar foraging, and (2) why cross-pollination improves fruit set and genetic diversity. /no_think",
+  "Describe how a thermostat maintains room temperature, covering: (1) negative-feedback sensing against a setpoint, and (2) how hysteresis deadbands prevent rapid HVAC short-cycling. /no_think",
+  "Compare lossless and lossy compression by explaining: (1) exact bit-level reconstruction (FLAC/ZIP) vs. discarding perceptually redundant data (JPEG/MP3), and (2) when each is preferred. /no_think",
+  "Summarize how coral reefs protect coastlines, covering: (1) wave-energy dissipation across shallow reef crests, and (2) why reef degradation increases coastal flooding and beach erosion. /no_think",
+  "Explain capillary action in plants, covering: (1) water-molecule cohesion and adhesion to hydrophilic xylem walls, and (2) how surface tension works alongside transpiration pull. /no_think",
+  "Describe the role of a reverse proxy in web architecture, covering: (1) TLS termination, request routing, and static caching, and (2) how it shields backend application servers from direct exposure. /no_think",
 ];
 
 function pickRandomPrompt(isLarge) {
@@ -550,6 +550,8 @@ async function runMaster() {
 
   const poolState = loadPoolState();
   const walletMap = new Map(); // walletIdx -> walletObj
+  const poolWalletAddresses = new Set();
+  const isSelfOrPoolMiner = (minerAddr) => Boolean(minerAddr && poolWalletAddresses.has(minerAddr));
   const addrToIdx = new Map();
   const walletPool = []; // walletIdx[] waiting to claim
   const inferenceQueue = []; // { walletIdx, readyAt }
@@ -589,6 +591,7 @@ async function runMaster() {
       walletPool.push(wNum);
     }
     walletMap.set(wNum, wObj);
+    poolWalletAddresses.add(wObj.address);
   }
 
   walletPool.sort((a, b) => {
@@ -719,14 +722,15 @@ async function runMaster() {
       sysTotalMemGB < 6.5 ? 8 :
       sysTotalMemGB < 10.0 ? 12 :
       sysTotalMemGB < 18.0 ? 20 :
-      sysTotalMemGB < 36.0 ? 26 : 32;
+      sysTotalMemGB < 36.0 ? 48 : 56;
     const cpuCap =
       sysCpuThreads <= 2 ? 6 :
       sysCpuThreads <= 4 ? 12 :
       sysCpuThreads <= 8 ? 20 :
-      sysCpuThreads <= 16 ? 28 : 32;
+      sysCpuThreads <= 16 ? 32 :
+      sysCpuThreads <= 32 ? 48 : 56;
     const ipCap = inferViaProxy
-      ? (totalIps <= 12 ? Math.max(2, Math.min(6, totalIps)) : Math.min(32, Math.max(6, Math.floor(totalIps * 0.4))))
+      ? (totalIps <= 12 ? Math.max(2, Math.min(6, totalIps)) : Math.min(56, Math.max(6, Math.floor(totalIps * 0.4))))
       : Math.min(16, Math.min(ramCap, cpuCap));
     return Math.max(2, Math.min(ramCap, cpuCap, ipCap));
   };
@@ -1766,6 +1770,7 @@ async function runMaster() {
           Number(m.minEscrowFlop) <= queryFlop &&
           (spendFlop >= 3.5 || Number(m.minEscrowFlop) <= 0.95) &&
           !isMinerBusy(m.miner) &&
+          !isSelfOrPoolMiner(m.miner) &&
           (minerLocks.get(m.miner)?.size || 0) < maxConc
         )
         .sort((a, b) =>
@@ -1812,6 +1817,7 @@ async function runMaster() {
       if (!pick?.miner || !pick?.endpoint || !pick?.command) continue;
       if (spendFlop < 3.5 && Number(pick.max_flop) > 0.95) continue;
       if (isMinerBusy(pick.miner)) continue;
+      if (isSelfOrPoolMiner(pick.miner)) continue;
       if ((minerLocks.get(pick.miner)?.size || 0) >= maxConc) continue;
       candidates.push({ pick, model });
     }
@@ -1831,7 +1837,7 @@ async function runMaster() {
 
   function pickFromCustomMiners(spendFlop) {
     const customCandidates = loadCustomMiners()
-      .filter((m) => m.minFlop <= spendFlop && !isMinerBusy(m.miner) && (minerLocks.get(m.miner)?.size || 0) < m.maxConcurrency)
+      .filter((m) => m.minFlop <= spendFlop && !isMinerBusy(m.miner) && !isSelfOrPoolMiner(m.miner) && (minerLocks.get(m.miner)?.size || 0) < m.maxConcurrency)
       .sort((a, b) =>
         (getMinerPenaltyScore(a.miner) - getMinerPenaltyScore(b.miner)) ||
         ((minerLocks.get(a.miner)?.size || 0) - (minerLocks.get(b.miner)?.size || 0))
@@ -1865,6 +1871,7 @@ async function runMaster() {
         Number(m.minEscrowFlop) > 0 &&
         Number(m.minEscrowFlop) <= spendFlop &&
         !isMinerBusy(m.miner) &&
+        !isSelfOrPoolMiner(m.miner) &&
         (minerLocks.get(m.miner)?.size || 0) < (m.offerOnly ? 1 : MAX_MINER_CONCURRENCY)
       )
       .sort((a, b) =>
@@ -1985,6 +1992,7 @@ async function runMaster() {
         const picked = await pickMinerForSpend(baseSpendFlop, canHitOfficialStarter);
         if (!picked) return { reason: "no_miner" };
         const { pick, model } = picked;
+        if (pick.miner === w.address || isSelfOrPoolMiner(pick.miner)) return { reason: "no_miner" };
         const maxConc = pick.maxConcurrency || MAX_MINER_CONCURRENCY;
         const mSet = minerLocks.get(pick.miner) || new Set();
         if (mSet.size >= maxConc) return { reason: "miner_full", pick, maxConc };
@@ -2023,7 +2031,7 @@ async function runMaster() {
       const { pick, model, proxyState } = alloc;
       const spendFlop = pick.overrideSpendFlop || baseSpendFlop;
 
-      const maxTokens = spendFlop >= 3.5 ? 512 : 128;
+      const maxTokens = spendFlop >= 3.5 ? 1024 : 256;
       const prompt = pickRandomPrompt(spendFlop >= 3.5);
 
       const srcTag = pick.source ? `[${pick.source}]` : "";
@@ -2812,7 +2820,7 @@ async function runInferWorker() {
       model: payload.model,
       prompt: payload.prompt || pickRandomPrompt(Number(payload.spendFlop) >= 3.5),
       maxFlop: parseFlopToRaw(payload.spendFlop),
-      maxTokens: Number(payload.maxTokens) || 128,
+      maxTokens: Number(payload.maxTokens) || 256,
       via: payload.via || "force",
       ...(payload.indexerUrl ? { indexerUrl: payload.indexerUrl } : {}),
       ...(payload.maxDurationSeconds ? { maxDurationSeconds: Number(payload.maxDurationSeconds) } : {}),

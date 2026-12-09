@@ -1,12 +1,12 @@
 {
-  "version": "v4.1",
+  "version": "v4.2",
   "urgency": "recommended",
-  "updatedAt": "2026-12-09T17:23:27+08:00",
-  "notes": "大额推理☆/★亮橙色区分 + 矿工健康按接单能力统计 + 本次运行推理累计 + 大号低余额跳过小单 + 喜报栏置顶新版更新说明",
+  "updatedAt": "2026-12-09T20:07:19+08:00",
+  "notes": "大小单提示词深度与maxTokens翻倍(1024t/256t) + 防自刷矿工过滤 + 高配自动并发默认56 + 喜报栏置顶新版说明",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "774f7164a26ba0a8cfcbeabf25cc4a6eb4b778effdb601ae1e6b3ff21a0b9a8e",
-      "bytes": 120353
+      "sha256": "c31416eb3182b2f64f40aa21f11dd026ff3e07f1831637491019c70200b60fae",
+      "bytes": 136571
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
