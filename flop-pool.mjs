@@ -292,7 +292,7 @@ const C = {
   green: "\x1b[1;32m",
   yellow: "\x1b[1;33m",
   cyan: "\x1b[1;36m",
-  brightMagenta: "\x1b[95m",
+  brightOrange: "\x1b[38;5;214m",
   bold: "\x1b[1m",
 };
 
@@ -324,8 +324,8 @@ function formatErr(e, depth = 0) {
 function colorizeLine(prefix, l) {
   if (/触发 429|推理失败|异常|代理检测失败|进程退出|24h上限|休息 /.test(l)) return `${C.red}${prefix} ${l}${C.reset}`;
   if (/\[大额\]/.test(l)) {
-    if (/推理结算成功!|完成!/.test(l)) return `${C.bold}${C.brightMagenta}${prefix} ${l}${C.reset}`;
-    if (/选中矿工/.test(l)) return `${C.brightMagenta}${prefix} ${l}${C.reset}`;
+    if (/推理结算成功!|完成!/.test(l)) return `${C.bold}${C.brightOrange}${prefix} ${l}${C.reset}`;
+    if (/选中矿工/.test(l)) return `${C.brightOrange}${prefix} ${l}${C.reset}`;
   }
   if (/推理结算成功!|完成!|超时退款成功!|已导出对账单|扫描完成:/.test(l)) return `${C.green}${prefix} ${l}${C.reset}`;
   if (/领水成功!|代理连接成功!|启动方案B|推理网络已切换为/.test(l)) return `${C.cyan}${prefix} ${l}${C.reset}`;
@@ -1023,7 +1023,7 @@ async function runMaster() {
         const rateColor = eff.successRate1h === null ? C.dim : eff.successRate1h >= 80 ? C.green : eff.successRate1h >= 50 ? C.yellow : C.red;
         const rateText = eff.successRate1h === null ? "--" : `${eff.successRate1h}%`;
         tableLines.push(
-          `${C.cyan}近1h效率${C.reset}: 推理 ${C.green}${eff.total1h}号${C.reset}(小${eff.small1h}/${C.brightMagenta}大${eff.large1h}${C.reset}) | ` +
+          `${C.cyan}近1h效率${C.reset}: 推理 ${C.green}${eff.total1h}号${C.reset}(小${eff.small1h}/${C.brightOrange}大${eff.large1h}${C.reset}) | ` +
           `领水 ${C.cyan}${eff.faucet1h}号${C.reset} | ` +
           `成功率 ${rateColor}${rateText}${C.reset} | ` +
           `本次均速 ${C.yellow}${eff.avgPerHour}号/h${C.reset}`
@@ -1031,7 +1031,7 @@ async function runMaster() {
         const mh = getMinerPoolHealth(nowTs);
         tableLines.push(
           `${C.cyan}矿工健康${C.reset}: 小单矿工 ${C.green}可用${mh.smallAvail}${C.reset}/${mh.smallBlack > 0 ? C.red : C.dim}拉黑${mh.smallBlack}${C.reset} | ` +
-          `大单矿工 ${C.brightMagenta}可用${mh.largeAvail}${C.reset}/${mh.largeBlack > 0 ? C.red : C.dim}拉黑${mh.largeBlack}${C.reset} | ` +
+          `大单矿工 ${C.brightOrange}可用${mh.largeAvail}${C.reset}/${mh.largeBlack > 0 ? C.red : C.dim}拉黑${mh.largeBlack}${C.reset} | ` +
           `通道锁定 ${lockedCount > 0 ? C.red : C.dim}${lockedCount}${C.reset}  ${C.dim}(按 I 看IP明细)${C.reset}`
         );
         tableLines.push(`${C.bold}${"=".repeat(Math.min(cols - 1, 140))}${C.reset}`);
@@ -1993,7 +1993,7 @@ async function runMaster() {
 
       const srcTag = pick.source ? `[${pick.source}]` : "";
       const isLargeOrder = spendFlop >= 3.5;
-      const tierTag = isLargeOrder ? "[大额]" : "";
+      const tierTag = isLargeOrder ? "★[大额]" : "";
       masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 选中矿工 ${pick.miner} (${model}, ${spendFlop} FLOP, ${maxTokens}t)，发起推理并结算...`, true);
       let api = null;
       try {

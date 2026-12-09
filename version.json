@@ -1,19 +1,19 @@
 {
   "version": "v4.0",
   "urgency": "recommended",
-  "updatedAt": "2026-12-09T02:09:50+08:00",
-  "notes": "大额推理独立亮洋红高亮 + 顶部近1h效率与矿工健康看板（替换冗余活跃IP行）",
+  "updatedAt": "2026-12-09T10:05:41+08:00",
+  "notes": "大额推理独立亮橙色高亮+★标识 + 顶部近1h效率与矿工健康看板（替换冗余活跃IP行）",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "6adf9cc66332106067bbcad18b4f30ade7a38d72ea97ca130476e2d0977953a0",
-      "bytes": 118708
+      "sha256": "c6a0ed2b89011e1fd9dcb1f768b86bb91b0671cf581b0a85c1cd300f3d77a85d",
+      "bytes": 118712
     },
     "patch-sdk.mjs": {
       "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
       "bytes": 6721
     },
     "custom_miners.txt": {
-      "sha256": "00fe089eb44796c39507ea65056717c3299017cc637ac3527606785dd2a882de",
+      "sha256": "47f1c35eed1ac1f0b7f9e8486167dcac590e575d114c0e5019abbd144b5a9166",
       "bytes": 1162
     }
   }

@@ -9,7 +9,7 @@
 # 5EUZwoUcAdptDE73uAThLWTECbFV97X5KsN6enPiwobWgLe5,https://appliances-graduated-freedom-rights.trycloudflare.com,qwen/qwen3-8b,0.5,2
 
 # 2026-12-08 社区实测可用低门槛矿工（@AirdropKor_eth / @Eternals_io）：
-5EyJ7VAwYooAr1H3CjSKWtdiK7MtxS3jpuzZv5ztG5KcP1xR,https://miner2.legendbtc.trade,qwen/qwen3-4b,0.5,2
-5ECtQYMAFgM8epWunWR326p32GJiDHEbiBdYFWE4vCftYYwS,https://miner.pikachumania.site,qwen/qwen3-8b,0.8,2
-5Fc2KWr4XbBZ8p4obbDcHqtDcwFfqtnexvFNTzufWefRG2yW,https://legendbtc.trade,qwen/qwen3-4b,0.5,2
-5Fe4V1rEyzsGzoCSmZk6c4WX51KdPGY3zhgTaVazG4BZPJFa,https://flop-miner.pawtraito.online,qwen/qwen3-8b,0.5,2
+5EyJ7VAwYooAr1H3CjSKWtdiK7MtxS3jpuzZv5ztG5KcP1xR,https://miner2.legendbtc.trade,qwen/qwen3-4b,0.5,3
+5ECtQYMAFgM8epWunWR326p32GJiDHEbiBdYFWE4vCftYYwS,https://miner.pikachumania.site,qwen/qwen3-8b,0.8,3
+5Fc2KWr4XbBZ8p4obbDcHqtDcwFfqtnexvFNTzufWefRG2yW,https://legendbtc.trade,qwen/qwen3-4b,0.5,3
+5Fe4V1rEyzsGzoCSmZk6c4WX51KdPGY3zhgTaVazG4BZPJFa,https://flop-miner.pawtraito.online,qwen/qwen3-8b,0.5,6
