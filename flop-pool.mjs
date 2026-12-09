@@ -17,8 +17,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.3";
-const SCRIPT_CHANGELOG = "大单maxTokens调优至640t + 大单按模型参数(32B>14B>8B)降序加权并优先排除<=4B + 高配自动并发默认48";
+const SCRIPT_VERSION = "v4.4";
+const SCRIPT_CHANGELOG = "小单禁止占用14B/32B大模型矿工槽位 + 修复tierTag未定义调度异常";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -1779,6 +1779,7 @@ async function runMaster() {
           Number(m.minEscrowFlop) > 0 &&
           Number(m.minEscrowFlop) <= queryFlop &&
           (spendFlop >= 3.5 || Number(m.minEscrowFlop) <= 0.95) &&
+          (spendFlop >= 3.5 || getModelParamScore(m.model) < 14) &&
           !isMinerBusy(m.miner) &&
           !isSelfOrPoolMiner(m.miner) &&
           (minerLocks.get(m.miner)?.size || 0) < maxConc
@@ -1817,7 +1818,7 @@ async function runMaster() {
     // 兜底：若 /api/miners 暂不可用，回退到 4 模型 /pick 接口
     const models = spendFlop >= 3.5
       ? ["qwen/qwen3-32b", "qwen/qwen3-14b", "qwen/qwen3-8b", "qwen/qwen3-4b"]
-      : ["qwen/qwen3-4b", "qwen/qwen3-8b", "qwen/qwen3-1.7b", "qwen/qwen3-14b"];
+      : ["qwen/qwen3-4b", "qwen/qwen3-8b", "qwen/qwen3-1.7b"];
     const results = await Promise.allSettled(
       models.map(async (m) => {
         const resp = await fetch(`${PICKER_BASE}/pick?model=${encodeURIComponent(m)}&flop=${queryFlop}`, {
@@ -1833,6 +1834,7 @@ async function runMaster() {
       const { pick, model } = r.value || {};
       if (!pick?.miner || !pick?.endpoint || !pick?.command) continue;
       if (spendFlop < 3.5 && Number(pick.max_flop) > 0.95) continue;
+      if (spendFlop < 3.5 && getModelParamScore(model) >= 14) continue;
       if (isMinerBusy(pick.miner)) continue;
       if (isSelfOrPoolMiner(pick.miner)) continue;
       if ((minerLocks.get(pick.miner)?.size || 0) >= maxConc) continue;
@@ -1859,7 +1861,7 @@ async function runMaster() {
 
   function pickFromCustomMiners(spendFlop) {
     const rawCustom = loadCustomMiners()
-      .filter((m) => m.minFlop <= spendFlop && !isMinerBusy(m.miner) && !isSelfOrPoolMiner(m.miner) && (minerLocks.get(m.miner)?.size || 0) < m.maxConcurrency);
+      .filter((m) => m.minFlop <= spendFlop && (spendFlop >= 3.5 || getModelParamScore(m.model) < 14) && !isMinerBusy(m.miner) && !isSelfOrPoolMiner(m.miner) && (minerLocks.get(m.miner)?.size || 0) < m.maxConcurrency);
     const bigCustom = spendFlop >= 3.5
       ? rawCustom.filter((m) => getModelParamScore(m.model) > 4)
       : rawCustom;
@@ -1897,6 +1899,7 @@ async function runMaster() {
         Number(m.capacity_free_slots ?? 1) > 0 &&
         Number(m.minEscrowFlop) > 0 &&
         Number(m.minEscrowFlop) <= spendFlop &&
+        (spendFlop >= 3.5 || getModelParamScore(m.model) < 14) &&
         !isMinerBusy(m.miner) &&
         !isSelfOrPoolMiner(m.miner) &&
         (minerLocks.get(m.miner)?.size || 0) < (m.offerOnly ? 1 : MAX_MINER_CONCURRENCY)
@@ -1961,6 +1964,7 @@ async function runMaster() {
   const minerPickGate = createSemaphore(1);
 
   async function runInferenceTask(walletIdx) {
+    let tierTag = "";
     const w = walletMap.get(walletIdx);
     if (!w) return;
     w.status = "inferring";
@@ -2068,6 +2072,7 @@ async function runMaster() {
 
       const srcTag = pick.source ? `[${pick.source}]` : "";
       const isLargeOrder = spendFlop >= 3.5;
+      tierTag = isLargeOrder ? "[大单]" : "";
       const selectTag = isLargeOrder ? " ☆" : "";
       const doneTag = isLargeOrder ? " ★" : "";
       masterLog(`${tag}${proxyTag}${srcTag}${selectTag} 选中矿工 ${pick.miner} (${model}, ${spendFlop} FLOP, ${maxTokens}t)，发起推理并结算...`, true);
