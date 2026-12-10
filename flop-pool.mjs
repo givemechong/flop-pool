@@ -18,8 +18,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.12";
-const SCRIPT_CHANGELOG = "v4.6-v4.12合并更新：1)小单600s/大单900s超时+单矿工并发小3/大2+高配自动并发64(上限70)；2)内置跨平台动态Prompt生成器(700-950词防聚类)；3)小单Gas预留0.04且Gas<=1.1x余额>=0.94直冲0.9；4)纯FLOPMesh+高负载过滤+6h/24h熔断+30s复查+force模式+小单避开14B/32B";
+const SCRIPT_VERSION = "v4.13";
+const SCRIPT_CHANGELOG = "v4.6-v4.13合并更新：1)双向严格模型隔离(大单仅>=14B绝不降级/小单<=8B)+全局在途大单硬上限10；2)满载前置过滤+MinerCapacityFullyReserved/OfferNonceUsed短封15m不计熔断+settlement unknown自动链上复查；3)小单600s/大单900s超时+单矿工小3/大2+高配自动64(上限70)；4)内置动态Prompt(700-950词)+小单0.04预留/0.94直冲0.9+纯FLOPMesh+force模式";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -43,6 +43,7 @@ const ONE_FLOP = 10n ** 18n;
 const AGENT_VOUCHER_ASSET_ID = "0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee";
 const BASE_CHANNEL_FEE_FLOP = 0.025;
 const MAX_MINER_CONCURRENCY = 3;
+const MAX_LARGE_IN_FLIGHT = 10;
 const MAX_TOTAL_INFERENCES = 6;
 const MIN_INFER_FLOP = 0.60;
 
@@ -864,6 +865,7 @@ async function runMaster() {
   const busyInferIps = new Set();
   const minerLocks = new Map(); // miner -> Set<walletIdx>
   let activeInferCount = 0;
+  let activeLargeInferCount = 0;
   let voucherSyncRunning = false;
   let chainScanDone = false;
   let chainScanProgress = 0;
@@ -1785,6 +1787,10 @@ async function runMaster() {
   const recordMinerFailure = (miner, errText = "") => {
     const nowTs = Date.now();
     const prev = minerFailStats.get(miner) || { fails: 0, lastFailAt: nowTs, severeFails: 0 };
+    if (/MinerCapacityFullyReserved|OfferNonceUsed/i.test(errText)) {
+      minerBusyUntil.set(miner, nowTs + 15 * 60 * 1000);
+      return { fails: prev.fails, severeFails: prev.severeFails, coolMin: 15, isCapacityConflict: true };
+    }
     const busyUntil = minerBusyUntil.get(miner) || 0;
     const shouldReset = nowTs > busyUntil + 90 * 60 * 1000 && (nowTs - prev.lastFailAt) / 60_000 >= 90;
     const baseFails = shouldReset ? 0 : prev.fails;
@@ -1980,6 +1986,7 @@ async function runMaster() {
 
   function getModelParamScore(modelName) {
     const s = String(modelName || "").toLowerCase();
+    if (/72b|70b/.test(s)) return 72;
     if (/32b|30b/.test(s)) return 32;
     if (/14b/.test(s)) return 14;
     if (/8b/.test(s)) return 8;
@@ -1991,6 +1998,11 @@ async function runMaster() {
   const getMinerConcurrencyCap = (modelName) => (getModelParamScore(modelName) >= 14 ? 2 : 3);
 
   function isMinerCongested(m) {
+    const availCap = m?.availableCapacity ?? m?.available_capacity ?? m?.capacity_free_slots;
+    if (availCap !== undefined && availCap !== null && Number.isFinite(Number(availCap)) && Number(availCap) <= 0) return true;
+    const reserved = Number(m?.reserved ?? 0);
+    const maxCap = Number(m?.maxCapacity ?? m?.max_capacity ?? 0);
+    if (Number.isFinite(maxCap) && maxCap > 0 && Number.isFinite(reserved) && reserved >= maxCap) return true;
     const active = Number(m?.activeSessions ?? m?.active_sessions ?? m?.occupancy ?? m?.in_progress ?? m?.inProgress ?? 0);
     const cap = Number(m?.maxSessions ?? m?.max_sessions ?? m?.maxConcurrency ?? 0);
     if (Number.isFinite(active) && active >= 12) return true;
@@ -2014,16 +2026,13 @@ async function runMaster() {
           Number(m.minEscrowFlop) > 0 &&
           Number(m.minEscrowFlop) <= queryFlop &&
           (spendFlop >= 3.5 || Number(m.minEscrowFlop) <= 0.95) &&
-          (spendFlop >= 3.5 || getModelParamScore(m.model) < 14) &&
+          (spendFlop >= 3.5 ? getModelParamScore(m.model) >= 14 : getModelParamScore(m.model) < 14) &&
           !isMinerBusy(m.miner) &&
           !isSelfOrPoolMiner(m.miner) &&
           !isMinerCongested(m) &&
           (minerLocks.get(m.miner)?.size || 0) < getMinerConcurrencyCap(m.model)
         );
-      const bigPreferred = spendFlop >= 3.5
-        ? listCandidates.filter((m) => getModelParamScore(m.model) > 4)
-        : listCandidates;
-      const officialPool = bigPreferred.length > 0 ? bigPreferred : listCandidates;
+      const officialPool = listCandidates;
       officialPool.sort((a, b) =>
         (spendFlop >= 3.5 ? getModelParamScore(b.model) - getModelParamScore(a.model) : 0) ||
         (getMinerPenaltyScore(a.miner) - getMinerPenaltyScore(b.miner)) ||
@@ -2053,7 +2062,7 @@ async function runMaster() {
 
     // 兜底：若 /api/miners 暂不可用，回退到 4 模型 /pick 接口
     const models = spendFlop >= 3.5
-      ? ["qwen/qwen3-32b", "qwen/qwen3-14b", "qwen/qwen3-8b", "qwen/qwen3-4b"]
+      ? ["qwen/qwen3-32b", "qwen/qwen3-14b"]
       : ["qwen/qwen3-4b", "qwen/qwen3-8b", "qwen/qwen3-1.7b"];
     const results = await Promise.allSettled(
       models.map(async (m) => {
@@ -2071,16 +2080,14 @@ async function runMaster() {
       if (!pick?.miner || !pick?.endpoint || !pick?.command) continue;
       if (spendFlop < 3.5 && Number(pick.max_flop) > 0.95) continue;
       if (spendFlop < 3.5 && getModelParamScore(model) >= 14) continue;
+      if (spendFlop >= 3.5 && getModelParamScore(model) < 14) continue;
       if (isMinerBusy(pick.miner)) continue;
       if (isSelfOrPoolMiner(pick.miner)) continue;
       if ((minerLocks.get(pick.miner)?.size || 0) >= maxConc) continue;
       candidates.push({ pick, model });
     }
     if (candidates.length === 0) return null;
-    const bigPickPreferred = spendFlop >= 3.5
-      ? candidates.filter((c) => getModelParamScore(c.model) > 4)
-      : candidates;
-    const pickPool = bigPickPreferred.length > 0 ? bigPickPreferred : candidates;
+    const pickPool = candidates;
     pickPool.sort((a, b) =>
       (spendFlop >= 3.5 ? getModelParamScore(b.model) - getModelParamScore(a.model) : 0) ||
       (getMinerPenaltyScore(a.pick.miner) - getMinerPenaltyScore(b.pick.miner)) ||
@@ -2141,10 +2148,7 @@ async function runMaster() {
         !isMinerCongested(m) &&
         (minerLocks.get(m.miner)?.size || 0) < (m.offerOnly ? 1 : getMinerConcurrencyCap(m.model))
       );
-    const bigMesh = spendFlop >= 3.5
-      ? rawMesh.filter((m) => getModelParamScore(m.model) > 4)
-      : rawMesh;
-    const meshCandidates = (bigMesh.length > 0 ? bigMesh : rawMesh)
+    const meshCandidates = rawMesh
       .sort((a, b) =>
         (spendFlop >= 3.5 ? getModelParamScore(b.model) - getModelParamScore(a.model) : 0) ||
         (getMinerPenaltyScore(a.miner) - getMinerPenaltyScore(b.miner)) ||
@@ -2206,6 +2210,7 @@ async function runMaster() {
     activeInferCount++;
     scheduleRender();
     const tag = `[号#${w.idx}]`;
+    let acquiredLargeSlot = false;
     let acquiredMiner = null;
     let acquiredProxyWid = null;
     let proxyTag = "";
@@ -2261,6 +2266,9 @@ async function runMaster() {
           : Math.max(0.5, Math.min(0.9, Math.floor((status.free - smallReserve + 1e-9) * 100) / 100)));
 
       const alloc = await minerPickGate(async () => {
+        if (baseSpendFlop >= 3.5 && activeLargeInferCount >= MAX_LARGE_IN_FLIGHT) {
+          return { reason: "large_cap_full" };
+        }
         const picked = await pickMinerForSpend(baseSpendFlop, canHitOfficialStarter);
         if (!picked) return { reason: "no_miner" };
         const { pick, model } = picked;
@@ -2273,6 +2281,10 @@ async function runMaster() {
         mSet.add(w.idx);
         minerLocks.set(pick.miner, mSet);
         acquiredMiner = pick.miner;
+        if (baseSpendFlop >= 3.5) {
+          activeLargeInferCount++;
+          acquiredLargeSlot = true;
+        }
         if (proxyState) {
           busyInferIps.add(proxyState.wid);
           acquiredProxyWid = proxyState.wid;
@@ -2282,6 +2294,12 @@ async function runMaster() {
         return { reason: "ok", pick, model, proxyState };
       });
 
+      if (alloc.reason === "large_cap_full") {
+        w.status = "funded";
+        inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 30_000 });
+        masterLog(`${tag} 在途大单已达硬上限(${activeLargeInferCount}/${MAX_LARGE_IN_FLIGHT})，错峰 30s 优先让路小单`);
+        return;
+      }
       if (alloc.reason === "no_miner") {
         w.status = "funded";
         inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 30_000 });
@@ -2379,11 +2397,48 @@ async function runMaster() {
         scheduleRender();
       } catch (err) {
         const errText = formatErr(err);
-        const { fails, coolMin } = recordMinerFailure(pick.miner, errText);
+        if (/cooperative settlement outcome unknown/i.test(errText)) {
+          if (api) await api.disconnect().catch(() => {});
+          masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 检测到 settlement outcome unknown，延迟 12s 自动复查链上状态...`, true);
+          await sleep(12_000);
+          const recheck = await getOnChainFreeFlop(w.address);
+          syncWalletMetrics(w, recheck, false);
+          if (recheck.reserved < 0.4 && (recheck.vouchers > status.vouchers || recheck.free < status.free - 0.3)) {
+            recordMinerSuccess(pick.miner);
+            const nextRunAt = Date.now() + (24 * 3600 + 300) * 1000;
+            w.status = "cooling";
+            w.readyAt = nextRunAt;
+            poolState[w.address] = {
+              ...(poolState[w.address] || {}),
+              nextRunAt,
+              lastDoneAt: new Date().toISOString(),
+              free: w.free,
+              voucher: w.voucher,
+            };
+            savePoolState(poolState);
+            masterLog(`${tag}${proxyTag}${doneTag} 自动复查确认已结算完成! 余额: ${recheck.free} FLOP | Agent Voucher: ${recheck.vouchers}`, true);
+            const isLargeSuccess = spendFlop >= 3.5;
+            inferenceSuccessEvents.push({ ts: Date.now(), isLarge: isLargeSuccess });
+            if (isLargeSuccess) {
+              totalLargeSuccess++;
+              sessionLargeSuccess++;
+            } else {
+              totalSmallSuccess++;
+              sessionSmallSuccess++;
+            }
+            scheduleRender();
+            return;
+          }
+        }
+        const { fails, coolMin, isCapacityConflict } = recordMinerFailure(pick.miner, errText);
         inferenceFailEvents.push(Date.now());
         const penaltyScore = getMinerPenaltyScore(pick.miner);
-        masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 推理失败(矿工累计失败${fails}次,拉黑${coolMin}m): ${errText}，复查余额...`, true);
-        masterLog(`矿工拉黑/降权: ${pick.miner} | 累计失败${fails}次 · 拉黑${coolMin}m · 降权分${penaltyScore} (${tag}${proxyTag}${srcTag})`, true);
+        if (isCapacityConflict) {
+          masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 矿工满载/竞态冲突(短封15m,不计熔断): ${errText}`, true);
+        } else {
+          masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 推理失败(矿工累计失败${fails}次,拉黑${coolMin}m): ${errText}，复查余额...`, true);
+          masterLog(`矿工拉黑/降权: ${pick.miner} | 累计失败${fails}次 · 拉黑${coolMin}m · 降权分${penaltyScore} (${tag}${proxyTag}${srcTag})`, true);
+        }
         if (api) await api.disconnect().catch(() => {});
         await sleep(15_000);
         const latest = await getOnChainFreeFlop(w.address);
@@ -2410,6 +2465,7 @@ async function runMaster() {
       masterLog(`${tag}${proxyTag} 推理调度异常: ${e?.message || e}`);
     } finally {
       w.inferIsLarge = false;
+      if (acquiredLargeSlot) activeLargeInferCount = Math.max(0, activeLargeInferCount - 1);
       if (acquiredMiner) minerLocks.get(acquiredMiner)?.delete(w.idx);
       if (acquiredProxyWid) busyInferIps.delete(acquiredProxyWid);
       activeInferCount--;

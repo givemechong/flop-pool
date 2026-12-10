@@ -1,10 +1,10 @@
 {
-  "version": "v4.12",
-  "changelog": "v4.6-v4.12合并更新：1)小单600s/大单900s超时+单矿工并发小3/大2+高配自动并发64(上限70)；2)内置跨平台动态Prompt生成器(700-950词防聚类)；3)小单Gas预留0.04且Gas<=1.1x余额>=0.94直冲0.9；4)纯FLOPMesh+高负载过滤+6h/24h熔断+30s复查+force模式+小单避开14B/32B",
+  "version": "v4.13",
+  "changelog": "v4.6-v4.13合并更新：1)双向严格模型隔离(大单仅>=14B绝不降级/小单<=8B)+全局在途大单硬上限10；2)满载前置过滤+MinerCapacityFullyReserved/OfferNonceUsed短封15m不计熔断+settlement unknown自动链上复查；3)小单600s/大单900s超时+单矿工小3/大2+高配自动64(上限70)；4)内置动态Prompt(700-950词)+小单0.04预留/0.94直冲0.9+纯FLOPMesh+force模式",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "1dd0e3c17926994510bb77855b6335d83be631162dff4ce65e6391340578a1ca",
-      "bytes": 130633
+      "sha256": "0852422f30fc9a7c58b3919d1b476b616ca542cea6f3ef123c093209b90c5787",
+      "bytes": 133569
     },
     "custom_miners.txt": {
       "sha256": "47f1c35eed1ac1f0b7f9e8486167dcac590e575d114c0e5019abbd144b5a9166",
