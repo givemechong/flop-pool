@@ -18,8 +18,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.9";
-const SCRIPT_CHANGELOG = "v4.6-v4.9合并更新：1)内置跨平台动态程序化长/短Prompt生成器(防聚类+拉高G_n)；2)纯FLOPMesh+官方池调度(禁用不稳定自定义矿工)+高负载过滤+并发锁3；3)6h/24h阶梯长封熔断+600s安全超时+30s名额复查；4)保持force模式与小单避开14B/32B隔离";
+const SCRIPT_VERSION = "v4.11";
+const SCRIPT_CHANGELOG = "v4.6-v4.11合并更新：1)大小单超时分级(小单480s/大单900s)+单矿工并发放宽(<=8B=4/>=14B=5)+高配总并发提至96(上限110)；2)内置跨平台动态Prompt生成器瘦身至700-950词(提速+防聚类)；3)小单Gas预留0.04且Gas<=1.1x余额>=0.94直冲0.9；4)纯FLOPMesh+高负载过滤+6h/24h熔断+30s复查+force模式+小单避开14B/32B";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -103,13 +103,13 @@ function wrapPrompt(bodyLines, extraPoolFn, questions) {
   let words = countWords(prompt);
 
   let guard = 0;
-  while (words < 1140 && guard < 250) {
+  while (words < 720 && guard < 250) {
     lines.push(extraPoolFn(guard));
     prompt = `${header}\n\n${lines.join("\n")}\n\nQuestions:\n${footer}`;
     words = countWords(prompt);
     guard++;
   }
-  while (words > 1560 && lines.length > 20) {
+  while (words > 930 && lines.length > 10) {
     lines.pop();
     prompt = `${header}\n\n${lines.join("\n")}\n\nQuestions:\n${footer}`;
     words = countWords(prompt);
@@ -122,7 +122,7 @@ function genIncidentLogs() {
   const svcA = pick(["auth-gateway", "checkout-api", "ledger-core", "edge-router"]);
   const svcB = pick(["redis-session", "pg-primary", "kafka-ingest", "grpc-scorer"]);
   const baseTs = Date.now() - randomInt(3600, 86400) * 1000;
-  const lineCount = randomInt(80, 105);
+  const lineCount = randomInt(45, 60);
 
   const mkLog = (i) => {
     const ts = new Date(baseTs + i * randomInt(180, 950)).toISOString();
@@ -924,7 +924,7 @@ async function runMaster() {
   };
 
   let manualInferCap = Number(process.env.MAX_INFER) > 0
-    ? Math.max(2, Math.min(96, Math.floor(Number(process.env.MAX_INFER))))
+    ? Math.max(2, Math.min(110, Math.floor(Number(process.env.MAX_INFER))))
     : null;
 
   const computeAutoInferCap = () => {
@@ -933,21 +933,22 @@ async function runMaster() {
       sysTotalMemGB < 6.5 ? 8 :
       sysTotalMemGB < 10.0 ? 12 :
       sysTotalMemGB < 18.0 ? 20 :
-      sysTotalMemGB < 36.0 ? 48 : 48;
+      sysTotalMemGB < 36.0 ? 48 :
+      sysTotalMemGB < 60.0 ? 72 : 96;
     const cpuCap =
       sysCpuThreads <= 2 ? 6 :
       sysCpuThreads <= 4 ? 12 :
       sysCpuThreads <= 8 ? 20 :
       sysCpuThreads <= 16 ? 32 :
-      sysCpuThreads <= 32 ? 48 : 48;
+      sysCpuThreads <= 32 ? 48 : 96;
     const ipCap = inferViaProxy
-      ? (totalIps <= 12 ? Math.max(2, Math.min(6, totalIps)) : Math.min(48, Math.max(6, Math.floor(totalIps * 0.4))))
+      ? (totalIps <= 12 ? Math.max(2, Math.min(6, totalIps)) : Math.min(110, Math.max(6, Math.floor(totalIps * 0.4))))
       : Math.min(16, Math.min(ramCap, cpuCap));
     return Math.max(2, Math.min(ramCap, cpuCap, ipCap));
   };
 
   const getInferConcurrencyState = () => {
-    const hardIpMax = inferViaProxy ? Math.max(2, Math.min(96, totalIps)) : 24;
+    const hardIpMax = inferViaProxy ? Math.max(2, Math.min(110, totalIps)) : 24;
     const targetCap = Math.min(hardIpMax, manualInferCap ?? computeAutoInferCap());
     const reserveMB = sysTotalMemGB <= 8.5 ? 1024 : 1536;
     const extraAffordable = Math.max(0, Math.floor((sysAvailMemMB - reserveMB) / 135));
@@ -1631,7 +1632,7 @@ async function runMaster() {
       } else if (key === "s" || key === "S") {
         exportStatsReport();
       } else if (key === "+" || key === "=") {
-        const hardMax = inferViaProxy ? Math.max(2, Math.min(96, totalIps)) : 24;
+        const hardMax = inferViaProxy ? Math.max(2, Math.min(110, totalIps)) : 24;
         manualInferCap = Math.min(hardMax, (manualInferCap ?? computeAutoInferCap()) + 2);
         const msg = `[${now()}] 推理并发上限已调高至: ${manualInferCap} (按 A 键恢复智能适配)`;
         pushLog(colorizeLine("[模式]", msg), msg);
@@ -1987,6 +1988,8 @@ async function runMaster() {
     return 5;
   }
 
+  const getMinerConcurrencyCap = (modelName) => (getModelParamScore(modelName) >= 14 ? 5 : 4);
+
   function isMinerCongested(m) {
     const active = Number(m?.activeSessions ?? m?.active_sessions ?? m?.occupancy ?? m?.in_progress ?? m?.inProgress ?? 0);
     const cap = Number(m?.maxSessions ?? m?.max_sessions ?? m?.maxConcurrency ?? 0);
@@ -2015,7 +2018,7 @@ async function runMaster() {
           !isMinerBusy(m.miner) &&
           !isSelfOrPoolMiner(m.miner) &&
           !isMinerCongested(m) &&
-          (minerLocks.get(m.miner)?.size || 0) < maxConc
+          (minerLocks.get(m.miner)?.size || 0) < getMinerConcurrencyCap(m.model)
         );
       const bigPreferred = spendFlop >= 3.5
         ? listCandidates.filter((m) => getModelParamScore(m.model) > 4)
@@ -2040,7 +2043,7 @@ async function runMaster() {
             waiting: Number(best.waiting || 0),
             via: "force",
             source: "",
-            maxConcurrency: maxConc,
+            maxConcurrency: getMinerConcurrencyCap(best.model),
             maxDurationSeconds: 1800,
           },
           model: best.model,
@@ -2087,7 +2090,7 @@ async function runMaster() {
     );
     const best = pickPool[0];
     return {
-      pick: { ...best.pick, via: "force", source: "", maxConcurrency: maxConc, maxDurationSeconds: 1800 },
+      pick: { ...best.pick, via: "force", source: "", maxConcurrency: getMinerConcurrencyCap(best.model), maxDurationSeconds: 1800 },
       model: best.model,
     };
   }
@@ -2136,7 +2139,7 @@ async function runMaster() {
         !isMinerBusy(m.miner) &&
         !isSelfOrPoolMiner(m.miner) &&
         !isMinerCongested(m) &&
-        (minerLocks.get(m.miner)?.size || 0) < (m.offerOnly ? 1 : MAX_MINER_CONCURRENCY)
+        (minerLocks.get(m.miner)?.size || 0) < (m.offerOnly ? 1 : getMinerConcurrencyCap(m.model))
       );
     const bigMesh = spendFlop >= 3.5
       ? rawMesh.filter((m) => getModelParamScore(m.model) > 4)
@@ -2166,7 +2169,7 @@ async function runMaster() {
           indexerUrl: FLOPMESH_INDEXER_URL,
           via: m.offerOnly ? "offer" : "force",
           source: "FLOPMesh",
-          maxConcurrency: m.offerOnly ? 1 : MAX_MINER_CONCURRENCY,
+          maxConcurrency: m.offerOnly ? 1 : getMinerConcurrencyCap(m.model),
         },
         model: m.model,
       };
@@ -2246,21 +2249,23 @@ async function runMaster() {
 
       const gasM = Number(networkGasMultiplier || 3.0);
       const estFee = estimateChannelFeeFlop(gasM);
-      const baseSmallReserve = gasM >= 5.0 ? 0.16 : gasM >= 2.5 ? 0.10 : 0.08;
+      const baseSmallReserve = gasM >= 5.0 ? 0.16 : gasM >= 2.5 ? 0.10 : 0.04;
       const baseLargeReserve = gasM >= 5.0 ? 0.25 : gasM >= 2.5 ? 0.18 : 0.12;
       const smallReserve = Math.min(0.35, Math.max(baseSmallReserve, Number((estFee * 1.25).toFixed(3))));
       const largeReserve = Math.max(baseLargeReserve, Number((estFee * 1.6).toFixed(3)));
-      const canHitOfficialStarter = status.free < 3.6 && status.free >= Number((0.9 + smallReserve).toFixed(4));
+      const canHitOfficialStarter = status.free < 3.6 && ((gasM <= 1.1 && status.free >= 0.94) || status.free >= Number((0.9 + smallReserve).toFixed(4)));
       const baseSpendFlop = status.free >= 3.6
-        ? Math.min(9.8, Math.floor((status.free - largeReserve) * 10) / 10)
-        : Math.max(0.5, Math.min(0.9, Math.floor((status.free - smallReserve) * 100) / 100));
+        ? Math.min(9.8, Math.floor((status.free - largeReserve + 1e-9) * 10) / 10)
+        : (canHitOfficialStarter
+          ? 0.9
+          : Math.max(0.5, Math.min(0.9, Math.floor((status.free - smallReserve + 1e-9) * 100) / 100)));
 
       const alloc = await minerPickGate(async () => {
         const picked = await pickMinerForSpend(baseSpendFlop, canHitOfficialStarter);
         if (!picked) return { reason: "no_miner" };
         const { pick, model } = picked;
         if (pick.miner === w.address || isSelfOrPoolMiner(pick.miner)) return { reason: "no_miner" };
-        const maxConc = Math.min(pick.maxConcurrency || MAX_MINER_CONCURRENCY, MAX_MINER_CONCURRENCY);
+        const maxConc = pick.maxConcurrency || getMinerConcurrencyCap(model);
         const mSet = minerLocks.get(pick.miner) || new Set();
         if (mSet.size >= maxConc) return { reason: "miner_full", pick, maxConc };
         const proxyState = inferViaProxy ? pickProxyForInference(Math.max(0, Number(w.idx || 1) - 1)) : null;
@@ -2309,6 +2314,7 @@ async function runMaster() {
       masterLog(`${tag}${proxyTag}${srcTag}${selectTag} 选中矿工 ${pick.miner} (${model}, ${spendFlop} FLOP, ${maxTokens}t)，发起推理并结算...`, true);
       let api = null;
       try {
+        const inferTimeoutMs = spendFlop >= 3.5 ? 900_000 : 480_000;
         let res;
         if (proxyState) {
           res = await runProxiedInferenceInChild(proxyState.proxyUrl, {
@@ -2323,7 +2329,7 @@ async function runMaster() {
             via: pick.via || "force",
             ...(pick.indexerUrl ? { indexerUrl: pick.indexerUrl } : {}),
             ...(pick.maxDurationSeconds ? { maxDurationSeconds: pick.maxDurationSeconds } : {}),
-          });
+          }, inferTimeoutMs);
         } else {
           api = await connectInferRpc(pick.rpc, 45_000);
           res = await runDirectSession({
