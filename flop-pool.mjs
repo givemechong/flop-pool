@@ -18,8 +18,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.11";
-const SCRIPT_CHANGELOG = "v4.6-v4.11合并更新：1)大小单超时分级(小单480s/大单900s)+单矿工并发放宽(<=8B=4/>=14B=5)+高配总并发提至96(上限110)；2)内置跨平台动态Prompt生成器瘦身至700-950词(提速+防聚类)；3)小单Gas预留0.04且Gas<=1.1x余额>=0.94直冲0.9；4)纯FLOPMesh+高负载过滤+6h/24h熔断+30s复查+force模式+小单避开14B/32B";
+const SCRIPT_VERSION = "v4.12";
+const SCRIPT_CHANGELOG = "v4.6-v4.12合并更新：1)小单600s/大单900s超时+单矿工并发小3/大2+高配自动并发64(上限70)；2)内置跨平台动态Prompt生成器(700-950词防聚类)；3)小单Gas预留0.04且Gas<=1.1x余额>=0.94直冲0.9；4)纯FLOPMesh+高负载过滤+6h/24h熔断+30s复查+force模式+小单避开14B/32B";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -934,15 +934,15 @@ async function runMaster() {
       sysTotalMemGB < 10.0 ? 12 :
       sysTotalMemGB < 18.0 ? 20 :
       sysTotalMemGB < 36.0 ? 48 :
-      sysTotalMemGB < 60.0 ? 72 : 96;
+      sysTotalMemGB < 60.0 ? 56 : 64;
     const cpuCap =
       sysCpuThreads <= 2 ? 6 :
       sysCpuThreads <= 4 ? 12 :
       sysCpuThreads <= 8 ? 20 :
       sysCpuThreads <= 16 ? 32 :
-      sysCpuThreads <= 32 ? 48 : 96;
+      sysCpuThreads <= 32 ? 48 : 64;
     const ipCap = inferViaProxy
-      ? (totalIps <= 12 ? Math.max(2, Math.min(6, totalIps)) : Math.min(110, Math.max(6, Math.floor(totalIps * 0.4))))
+      ? (totalIps <= 12 ? Math.max(2, Math.min(6, totalIps)) : Math.min(70, Math.max(6, Math.floor(totalIps * 0.4))))
       : Math.min(16, Math.min(ramCap, cpuCap));
     return Math.max(2, Math.min(ramCap, cpuCap, ipCap));
   };
@@ -1988,7 +1988,7 @@ async function runMaster() {
     return 5;
   }
 
-  const getMinerConcurrencyCap = (modelName) => (getModelParamScore(modelName) >= 14 ? 5 : 4);
+  const getMinerConcurrencyCap = (modelName) => (getModelParamScore(modelName) >= 14 ? 2 : 3);
 
   function isMinerCongested(m) {
     const active = Number(m?.activeSessions ?? m?.active_sessions ?? m?.occupancy ?? m?.in_progress ?? m?.inProgress ?? 0);
@@ -2314,7 +2314,7 @@ async function runMaster() {
       masterLog(`${tag}${proxyTag}${srcTag}${selectTag} 选中矿工 ${pick.miner} (${model}, ${spendFlop} FLOP, ${maxTokens}t)，发起推理并结算...`, true);
       let api = null;
       try {
-        const inferTimeoutMs = spendFlop >= 3.5 ? 900_000 : 480_000;
+        const inferTimeoutMs = spendFlop >= 3.5 ? 900_000 : 600_000;
         let res;
         if (proxyState) {
           res = await runProxiedInferenceInChild(proxyState.proxyUrl, {
