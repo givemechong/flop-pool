@@ -18,8 +18,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.18";
-const SCRIPT_CHANGELOG = "v4.6-v4.18合并更新：1)硬件自适应初始并发(16G约28/96G约68,+键最高120)+单矿工并发1+矿工30s冷却防连击；2)接入SDK beforeOpen/onPrepared/onVerified四段计时(未过onVerified小180s/大240s快断,过onVerified小540s/大660s结算保护)；3)大单上限18(30m超时率>45%自动降8)+槽位释放立即补位；4)SDK 0.17.0异步领水/双向模型隔离/小单128t大单384t/小单0.04预留0.94直冲0.9";
+const SCRIPT_VERSION = "v4.19";
+const SCRIPT_CHANGELOG = "v4.6-v4.19合并更新：1)查余额与推理派单分片限流(并发<=12)+批次随机抖动错峰(500-2000ms)+RPC超时10-25s退避保护；2)硬件自适应初始并发(+键最高120)+单矿工1并发+矿工30s冷却；3)SDK四段计时(未过onVerified小180s/大240s快断,过onVerified小540s/大660s保护)；4)大单上限18(超时率>45%降8)+SDK 0.17.0异步领水/双向模型隔离/小单0.04预留0.94直冲0.9";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -2272,6 +2272,7 @@ async function runMaster() {
   }
 
   const minerPickGate = createSemaphore(1);
+  const rpcBalanceGate = createSemaphore(12);
 
   async function runInferenceTask(walletIdx, preReservedLarge = false) {
     let tierTag = "";
@@ -2291,7 +2292,7 @@ async function runMaster() {
     let proxyTag = "";
 
     try {
-      const status = await getOnChainFreeFlop(w.address);
+      const status = await rpcBalanceGate(() => getOnChainFreeFlop(w.address));
       syncWalletMetrics(w, status, true);
       w.inferIsLarge = status.free >= 3.6;
       scheduleRender();
@@ -2478,6 +2479,13 @@ async function runMaster() {
         scheduleRender();
       } catch (err) {
         const errText = formatErr(err);
+        if (/RPC连接超时|connectInferRpc|ECONNRESET|ETIMEDOUT/i.test(errText)) {
+          const backoffMs = 10_000 + Math.floor(Math.random() * 15_000);
+          w.status = "funded";
+          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + backoffMs });
+          masterLog(`${tag}${proxyTag}${srcTag}${tierTag} RPC连接异常(${errText})，退避 ${Math.round(backoffMs / 1000)}s 后重试`, true);
+          return;
+        }
         recentInferOutcomes.push({ ts: Date.now(), isTimeout: /超时|timeout/i.test(errText) });
         if (/cooperative settlement outcome unknown/i.test(errText)) {
           if (api) await api.disconnect().catch(() => {});
@@ -2543,9 +2551,11 @@ async function runMaster() {
         if (api) await api.disconnect().catch(() => {});
       }
     } catch (e) {
+      const msg = String(e?.message || e);
+      const backoffMs = /RPC|超时|timeout/i.test(msg) ? (10_000 + Math.floor(Math.random() * 15_000)) : 120_000;
       w.status = "funded";
-      inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 120_000 });
-      masterLog(`${tag}${proxyTag} 推理调度异常: ${e?.message || e}`);
+      inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + backoffMs });
+      masterLog(`${tag}${proxyTag} 推理调度异常: ${msg} (${Math.round(backoffMs / 1000)}s后重试)`);
     } finally {
       w.inferIsLarge = false;
       if (acquiredLargeSlot) activeLargeInferCount = Math.max(0, activeLargeInferCount - 1);
@@ -2553,7 +2563,7 @@ async function runMaster() {
       if (acquiredProxyWid) busyInferIps.delete(acquiredProxyWid);
       activeInferCount--;
       scheduleRender();
-      setImmediate(dispatchInferenceSlots);
+      scheduleDispatchWithJitter();
     }
   }
 
@@ -2802,10 +2812,23 @@ async function runMaster() {
   refreshAvailableMemory();
   setInterval(refreshAvailableMemory, 10_000);
 
+  let dispatchTimer = null;
+  let nextDispatchAllowedAt = 0;
+
+  function scheduleDispatchWithJitter() {
+    if (dispatchTimer) return;
+    const delay = 500 + Math.floor(Math.random() * 1500);
+    dispatchTimer = setTimeout(() => {
+      dispatchTimer = null;
+      dispatchInferenceSlots();
+    }, delay);
+  }
+
   function dispatchInferenceSlots() {
+    const nowTs = Date.now();
+    if (nowTs < nextDispatchAllowedAt) return;
     const { effectiveCap } = getInferConcurrencyState();
     if (activeInferCount >= effectiveCap || inferenceQueue.length === 0) return;
-    const nowTs = Date.now();
     let launched = 0;
     while (activeInferCount < effectiveCap && launched < 3 && inferenceQueue.length > 0) {
       let pickIdx = -1;
@@ -2828,6 +2851,9 @@ async function runMaster() {
       if (isLargeDispatch) activeLargeInferCount++;
       launched++;
       runInferenceTask(item.walletIdx, isLargeDispatch);
+    }
+    if (launched > 0) {
+      nextDispatchAllowedAt = Date.now() + 500 + Math.floor(Math.random() * 1500);
     }
   }
 
