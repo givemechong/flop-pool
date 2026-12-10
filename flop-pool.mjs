@@ -18,8 +18,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.13";
-const SCRIPT_CHANGELOG = "v4.6-v4.13合并更新：1)双向严格模型隔离(大单仅>=14B绝不降级/小单<=8B)+全局在途大单硬上限10；2)满载前置过滤+MinerCapacityFullyReserved/OfferNonceUsed短封15m不计熔断+settlement unknown自动链上复查；3)小单600s/大单900s超时+单矿工小3/大2+高配自动64(上限70)；4)内置动态Prompt(700-950词)+小单0.04预留/0.94直冲0.9+纯FLOPMesh+force模式";
+const SCRIPT_VERSION = "v4.14";
+const SCRIPT_CHANGELOG = "v4.6-v4.14合并更新：1)大单maxTokens降至384+动态Prompt瘦身至550-750词(避开60s强断)+32B优先排序；2)彻底修死大单并发<=10(调度入口+派单双锁)；3)推理阶段诊断日志+120s无响应快速失败；4)SDK升级0.17.0+异步领水+双向模型隔离+满载15m短封+settlement unknown复查+小单0.04预留/0.94直冲0.9";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -104,13 +104,13 @@ function wrapPrompt(bodyLines, extraPoolFn, questions) {
   let words = countWords(prompt);
 
   let guard = 0;
-  while (words < 720 && guard < 250) {
+  while (words < 570 && guard < 250) {
     lines.push(extraPoolFn(guard));
     prompt = `${header}\n\n${lines.join("\n")}\n\nQuestions:\n${footer}`;
     words = countWords(prompt);
     guard++;
   }
-  while (words > 930 && lines.length > 10) {
+  while (words > 730 && lines.length > 10) {
     lines.pop();
     prompt = `${header}\n\n${lines.join("\n")}\n\nQuestions:\n${footer}`;
     words = countWords(prompt);
@@ -123,7 +123,7 @@ function genIncidentLogs() {
   const svcA = pick(["auth-gateway", "checkout-api", "ledger-core", "edge-router"]);
   const svcB = pick(["redis-session", "pg-primary", "kafka-ingest", "grpc-scorer"]);
   const baseTs = Date.now() - randomInt(3600, 86400) * 1000;
-  const lineCount = randomInt(45, 60);
+  const lineCount = randomInt(32, 44);
 
   const mkLog = (i) => {
     const ts = new Date(baseTs + i * randomInt(180, 950)).toISOString();
@@ -1717,6 +1717,8 @@ async function runMaster() {
     new Promise((resolve, reject) => {
       let settled = false;
       let errText = "";
+      let currentStage = "启动子进程";
+      let stageStartedAt = Date.now();
       const child = spawn(process.execPath, ["--max-old-space-size=384", selfPath], {
         cwd: process.cwd(),
         env: {
@@ -1728,12 +1730,27 @@ async function runMaster() {
         stdio: ["ignore", "ignore", "pipe", "ipc"],
       });
 
+      const stageTag = () => `[阶段:${currentStage}, 耗时:${Math.round((Date.now() - stageStartedAt) / 1000)}s]`;
+
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        clearInterval(idleCheckTimer);
         try { child.kill(); } catch {}
-        reject(new Error(`代理推理超时(${Math.round(timeoutMs / 1000)}s)`));
+        reject(new Error(`代理推理超时(${Math.round(timeoutMs / 1000)}s) ${stageTag()}`));
       }, timeoutMs);
+
+      const idleCheckTimer = setInterval(() => {
+        if (settled) return;
+        const stageElapsed = Date.now() - stageStartedAt;
+        if ((currentStage === "启动子进程" || currentStage === "建连RPC") && stageElapsed >= 120_000) {
+          settled = true;
+          clearTimeout(timer);
+          clearInterval(idleCheckTimer);
+          try { child.kill(); } catch {}
+          reject(new Error(`建连/RPC无响应超时(120s) ${stageTag()}`));
+        }
+      }, 10_000);
 
       child.stderr.on("data", (d) => {
         errText += d.toString("utf8");
@@ -1742,14 +1759,19 @@ async function runMaster() {
 
       child.on("message", (msg) => {
         if (settled || !msg) return;
-        if (msg.type === "infer_ok") {
+        if (msg.type === "stage" && msg.stage) {
+          currentStage = String(msg.stage);
+          stageStartedAt = Date.now();
+        } else if (msg.type === "infer_ok") {
           settled = true;
           clearTimeout(timer);
+          clearInterval(idleCheckTimer);
           resolve({ channelId: msg.channelId });
         } else if (msg.type === "infer_err") {
           settled = true;
           clearTimeout(timer);
-          reject(new Error(msg.message || "代理推理失败"));
+          clearInterval(idleCheckTimer);
+          reject(new Error(`${msg.message || "代理推理失败"} ${stageTag()}`));
         }
       });
 
@@ -1757,13 +1779,15 @@ async function runMaster() {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        reject(new Error(`代理推理子进程退出(code=${code})${errText ? ": " + errText.trim().split(/\r?\n/).pop() : ""}`));
+        clearInterval(idleCheckTimer);
+        reject(new Error(`代理推理子进程退出(code=${code}) ${stageTag()}${errText ? ": " + errText.trim().split(/\r?\n/).pop() : ""}`));
       });
 
       child.on("error", (err) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearInterval(idleCheckTimer);
         reject(err);
       });
     });
@@ -2201,16 +2225,19 @@ async function runMaster() {
 
   const minerPickGate = createSemaphore(1);
 
-  async function runInferenceTask(walletIdx) {
+  async function runInferenceTask(walletIdx, preReservedLarge = false) {
     let tierTag = "";
     const w = walletMap.get(walletIdx);
-    if (!w) return;
+    if (!w) {
+      if (preReservedLarge) activeLargeInferCount = Math.max(0, activeLargeInferCount - 1);
+      return;
+    }
     w.status = "inferring";
-    w.inferIsLarge = Number(w.free || 0) >= 3.6;
+    w.inferIsLarge = preReservedLarge || Number(w.free || 0) >= 3.6;
     activeInferCount++;
     scheduleRender();
     const tag = `[号#${w.idx}]`;
-    let acquiredLargeSlot = false;
+    let acquiredLargeSlot = preReservedLarge;
     let acquiredMiner = null;
     let acquiredProxyWid = null;
     let proxyTag = "";
@@ -2265,8 +2292,13 @@ async function runMaster() {
           ? 0.9
           : Math.max(0.5, Math.min(0.9, Math.floor((status.free - smallReserve + 1e-9) * 100) / 100)));
 
+      if (baseSpendFlop < 3.5 && acquiredLargeSlot) {
+        activeLargeInferCount = Math.max(0, activeLargeInferCount - 1);
+        acquiredLargeSlot = false;
+      }
+
       const alloc = await minerPickGate(async () => {
-        if (baseSpendFlop >= 3.5 && activeLargeInferCount >= MAX_LARGE_IN_FLIGHT) {
+        if (baseSpendFlop >= 3.5 && !acquiredLargeSlot && activeLargeInferCount >= MAX_LARGE_IN_FLIGHT) {
           return { reason: "large_cap_full" };
         }
         const picked = await pickMinerForSpend(baseSpendFlop, canHitOfficialStarter);
@@ -2281,7 +2313,7 @@ async function runMaster() {
         mSet.add(w.idx);
         minerLocks.set(pick.miner, mSet);
         acquiredMiner = pick.miner;
-        if (baseSpendFlop >= 3.5) {
+        if (baseSpendFlop >= 3.5 && !acquiredLargeSlot) {
           activeLargeInferCount++;
           acquiredLargeSlot = true;
         }
@@ -2321,7 +2353,7 @@ async function runMaster() {
       const { pick, model, proxyState } = alloc;
       const spendFlop = pick.overrideSpendFlop || baseSpendFlop;
 
-      const maxTokens = spendFlop >= 3.5 ? 640 : 256;
+      const maxTokens = spendFlop >= 3.5 ? 384 : 256;
       const prompt = pickRandomPrompt(spendFlop >= 3.5);
 
       const srcTag = pick.source ? `[${pick.source}]` : "";
@@ -2725,10 +2757,13 @@ async function runMaster() {
     let launched = 0;
     while (activeInferCount < effectiveCap && launched < 3 && inferenceQueue.length > 0) {
       let pickIdx = -1;
+      const largeSlotsFull = activeLargeInferCount >= MAX_LARGE_IN_FLIGHT;
       for (let i = 0; i < inferenceQueue.length; i++) {
         if (inferenceQueue[i].readyAt > nowTs) continue;
         const w = walletMap.get(inferenceQueue[i].walletIdx);
-        if (Number(w?.free || 0) >= 3.6) {
+        const isLargeCandidate = Number(w?.free || 0) >= 3.6;
+        if (isLargeCandidate) {
+          if (largeSlotsFull) continue;
           pickIdx = i;
           break;
         }
@@ -2736,8 +2771,11 @@ async function runMaster() {
       }
       if (pickIdx === -1) break;
       const item = inferenceQueue.splice(pickIdx, 1)[0];
+      const pickedW = walletMap.get(item.walletIdx);
+      const isLargeDispatch = Number(pickedW?.free || 0) >= 3.6;
+      if (isLargeDispatch) activeLargeInferCount++;
       launched++;
-      runInferenceTask(item.walletIdx);
+      runInferenceTask(item.walletIdx, isLargeDispatch);
     }
   }, 1_500);
 
@@ -2860,7 +2898,7 @@ async function runMaster() {
               }
               wState.ipStatus = "发起领水中";
               workerLog(prefix, `[${now()}] ${tag} 队列允许 (pending=${pending})，发起签名领水...`);
-              const res = await claimTestnetAgentFunds(w.address, { nonce, sign: (m) => u8aToHex(w.pair.sign(m)) });
+              const res = await claimTestnetAgentFunds(w.address, { nonce, asyncClaims: true, sign: (m) => u8aToHex(w.pair.sign(m)) });
               return { type: "claim_res", res };
             })
           );
@@ -3141,7 +3179,9 @@ async function runInferWorker() {
   const pair = keyring.addFromUri(payload.mnemonic);
   let api = null;
   try {
+    if (process.send) process.send({ type: "stage", stage: "建连RPC" });
     api = await connectInferRpc(payload.rpc, 45_000);
+    if (process.send) process.send({ type: "stage", stage: "开通道与推理" });
     const res = await runDirectSession({
       api,
       signer: pair,
@@ -3155,6 +3195,7 @@ async function runInferWorker() {
       ...(payload.indexerUrl ? { indexerUrl: payload.indexerUrl } : {}),
       ...(payload.maxDurationSeconds ? { maxDurationSeconds: Number(payload.maxDurationSeconds) } : {}),
     });
+    if (process.send) process.send({ type: "stage", stage: "结算完成" });
     if (process.send) process.send({ type: "infer_ok", channelId: String(res.channelId) });
     await sleep(200);
   } catch (e) {
