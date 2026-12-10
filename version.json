@@ -1,10 +1,10 @@
 {
-  "version": "v4.17",
-  "changelog": "v4.6-v4.17合并更新：1)大单在途上限提至22+900s超时动态回退保护(18m内>=2次降15/>=4次降12)+单矿工并发保持1；2)小单128t/720s+大单384t/900s/550-750词+32B优先；3)SDK 0.17.0异步领水+pending上限320+推理阶段诊断/120s快速失败；4)双向模型隔离+满载15m短封+settlement unknown复查+小单0.04预留/0.94直冲0.9",
+  "version": "v4.18",
+  "changelog": "v4.6-v4.18合并更新：1)硬件自适应初始并发(16G约28/96G约68,+键最高120)+单矿工并发1+矿工30s冷却防连击；2)接入SDK beforeOpen/onPrepared/onVerified四段计时(未过onVerified小180s/大240s快断,过onVerified小540s/大660s结算保护)；3)大单上限18(30m超时率>45%自动降8)+槽位释放立即补位；4)SDK 0.17.0异步领水/双向模型隔离/小单128t大单384t/小单0.04预留0.94直冲0.9",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "94d6e5c9c1dba1d65828d60ea7d2a6999fef57e29c60d4a435ddcce0ea0b6cb7",
-      "bytes": 136048
+      "sha256": "1e0b982443f62633a302aa7946ba540211918b8599873f9e9c7a4da767f9b68a",
+      "bytes": 138332
     },
     "custom_miners.txt": {
       "sha256": "47f1c35eed1ac1f0b7f9e8486167dcac590e575d114c0e5019abbd144b5a9166",

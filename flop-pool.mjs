@@ -18,8 +18,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.17";
-const SCRIPT_CHANGELOG = "v4.6-v4.17合并更新：1)大单在途上限提至22+900s超时动态回退保护(18m内>=2次降15/>=4次降12)+单矿工并发保持1；2)小单128t/720s+大单384t/900s/550-750词+32B优先；3)SDK 0.17.0异步领水+pending上限320+推理阶段诊断/120s快速失败；4)双向模型隔离+满载15m短封+settlement unknown复查+小单0.04预留/0.94直冲0.9";
+const SCRIPT_VERSION = "v4.18";
+const SCRIPT_CHANGELOG = "v4.6-v4.18合并更新：1)硬件自适应初始并发(16G约28/96G约68,+键最高120)+单矿工并发1+矿工30s冷却防连击；2)接入SDK beforeOpen/onPrepared/onVerified四段计时(未过onVerified小180s/大240s快断,过onVerified小540s/大660s结算保护)；3)大单上限18(30m超时率>45%自动降8)+槽位释放立即补位；4)SDK 0.17.0异步领水/双向模型隔离/小单128t大单384t/小单0.04预留0.94直冲0.9";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -43,7 +43,7 @@ const ONE_FLOP = 10n ** 18n;
 const AGENT_VOUCHER_ASSET_ID = "0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee";
 const BASE_CHANNEL_FEE_FLOP = 0.025;
 const MAX_MINER_CONCURRENCY = 3;
-const MAX_LARGE_IN_FLIGHT = 22;
+const MAX_LARGE_IN_FLIGHT = 18;
 const MAX_TOTAL_INFERENCES = 6;
 const MIN_INFER_FLOP = 0.60;
 
@@ -866,12 +866,14 @@ async function runMaster() {
   const minerLocks = new Map(); // miner -> Set<walletIdx>
   let activeInferCount = 0;
   let activeLargeInferCount = 0;
-  const largeTimeoutEvents = [];
+  const recentInferOutcomes = []; // { ts, isTimeout }
   const getEffectiveLargeCap = () => {
-    const cutoff = Date.now() - 18 * 60 * 1000;
-    while (largeTimeoutEvents.length > 0 && largeTimeoutEvents[0] < cutoff) largeTimeoutEvents.shift();
-    if (largeTimeoutEvents.length >= 4) return 12;
-    if (largeTimeoutEvents.length >= 2) return 15;
+    const cutoff = Date.now() - 30 * 60 * 1000;
+    while (recentInferOutcomes.length > 0 && recentInferOutcomes[0].ts < cutoff) recentInferOutcomes.shift();
+    if (recentInferOutcomes.length >= 6) {
+      const timeouts = recentInferOutcomes.filter((x) => x.isTimeout).length;
+      if (timeouts / recentInferOutcomes.length > 0.45) return 8;
+    }
     return MAX_LARGE_IN_FLIGHT;
   };
   let voucherSyncRunning = false;
@@ -934,7 +936,7 @@ async function runMaster() {
   };
 
   let manualInferCap = Number(process.env.MAX_INFER) > 0
-    ? Math.max(2, Math.min(110, Math.floor(Number(process.env.MAX_INFER))))
+    ? Math.max(2, Math.min(120, Math.floor(Number(process.env.MAX_INFER))))
     : null;
 
   const computeAutoInferCap = () => {
@@ -942,23 +944,24 @@ async function runMaster() {
       sysTotalMemGB < 4.5 ? 5 :
       sysTotalMemGB < 6.5 ? 8 :
       sysTotalMemGB < 10.0 ? 12 :
-      sysTotalMemGB < 18.0 ? 20 :
+      sysTotalMemGB < 18.0 ? 28 :
       sysTotalMemGB < 36.0 ? 48 :
-      sysTotalMemGB < 60.0 ? 56 : 64;
+      sysTotalMemGB < 60.0 ? 60 : 68;
     const cpuCap =
       sysCpuThreads <= 2 ? 6 :
       sysCpuThreads <= 4 ? 12 :
       sysCpuThreads <= 8 ? 20 :
-      sysCpuThreads <= 16 ? 32 :
-      sysCpuThreads <= 32 ? 48 : 64;
+      sysCpuThreads <= 12 ? 28 :
+      sysCpuThreads <= 16 ? 36 :
+      sysCpuThreads <= 32 ? 48 : 68;
     const ipCap = inferViaProxy
-      ? (totalIps <= 12 ? Math.max(2, Math.min(6, totalIps)) : Math.min(70, Math.max(6, Math.floor(totalIps * 0.4))))
+      ? (totalIps <= 12 ? Math.max(2, Math.min(6, totalIps)) : Math.min(72, Math.max(6, Math.floor(totalIps * 0.4))))
       : Math.min(16, Math.min(ramCap, cpuCap));
     return Math.max(2, Math.min(ramCap, cpuCap, ipCap));
   };
 
   const getInferConcurrencyState = () => {
-    const hardIpMax = inferViaProxy ? Math.max(2, Math.min(110, totalIps)) : 24;
+    const hardIpMax = inferViaProxy ? Math.max(2, Math.min(120, totalIps)) : 24;
     const targetCap = Math.min(hardIpMax, manualInferCap ?? computeAutoInferCap());
     const reserveMB = sysTotalMemGB <= 8.5 ? 1024 : 1536;
     const extraAffordable = Math.max(0, Math.floor((sysAvailMemMB - reserveMB) / 135));
@@ -1642,7 +1645,7 @@ async function runMaster() {
       } else if (key === "s" || key === "S") {
         exportStatsReport();
       } else if (key === "+" || key === "=") {
-        const hardMax = inferViaProxy ? Math.max(2, Math.min(110, totalIps)) : 24;
+        const hardMax = inferViaProxy ? Math.max(2, Math.min(120, totalIps)) : 24;
         manualInferCap = Math.min(hardMax, (manualInferCap ?? computeAutoInferCap()) + 2);
         const msg = `[${now()}] 推理并发上限已调高至: ${manualInferCap} (按 A 键恢复智能适配)`;
         pushLog(colorizeLine("[模式]", msg), msg);
@@ -1725,8 +1728,13 @@ async function runMaster() {
     new Promise((resolve, reject) => {
       let settled = false;
       let errText = "";
-      let currentStage = "启动子进程";
-      let stageStartedAt = Date.now();
+      const isLarge = Number(payload?.spendFlop) >= 3.5;
+      const startedAt = Date.now();
+      let verified = false;
+      let verifiedAt = 0;
+      let currentStage = "启动";
+      let stageStartedAt = startedAt;
+      const stageDurations = {};
       const child = spawn(process.execPath, ["--max-old-space-size=384", selfPath], {
         cwd: process.cwd(),
         env: {
@@ -1738,27 +1746,52 @@ async function runMaster() {
         stdio: ["ignore", "ignore", "pipe", "ipc"],
       });
 
-      const stageTag = () => `[阶段:${currentStage}, 耗时:${Math.round((Date.now() - stageStartedAt) / 1000)}s]`;
+      const stageSummary = () => {
+        const curSec = Math.round((Date.now() - stageStartedAt) / 1000);
+        const parts = Object.entries(stageDurations).map(([k, v]) => `${k}${v}s`);
+        parts.push(`${currentStage}${curSec}s`);
+        return `[阶段:${parts.join("→")}]`;
+      };
 
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         clearInterval(idleCheckTimer);
         try { child.kill(); } catch {}
-        reject(new Error(`代理推理超时(${Math.round(timeoutMs / 1000)}s) ${stageTag()}`));
+        reject(new Error(`代理推理总超时(${Math.round(timeoutMs / 1000)}s) ${stageSummary()}`));
       }, timeoutMs);
 
       const idleCheckTimer = setInterval(() => {
         if (settled) return;
-        const stageElapsed = Date.now() - stageStartedAt;
-        if ((currentStage === "启动子进程" || currentStage === "建连RPC") && stageElapsed >= 120_000) {
-          settled = true;
-          clearTimeout(timer);
-          clearInterval(idleCheckTimer);
-          try { child.kill(); } catch {}
-          reject(new Error(`建连/RPC无响应超时(120s) ${stageTag()}`));
+        const nowTs = Date.now();
+        if (!verified) {
+          if ((currentStage === "启动" || currentStage === "建连RPC") && nowTs - stageStartedAt >= 120_000) {
+            settled = true;
+            clearTimeout(timer);
+            clearInterval(idleCheckTimer);
+            try { child.kill(); } catch {}
+            reject(new Error(`建连/RPC超时(120s) ${stageSummary()}`));
+            return;
+          }
+          const preVerifyLimit = isLarge ? 240_000 : 180_000;
+          if (nowTs - startedAt >= preVerifyLimit) {
+            settled = true;
+            clearTimeout(timer);
+            clearInterval(idleCheckTimer);
+            try { child.kill(); } catch {}
+            reject(new Error(`推理未过onVerified超时(${Math.round(preVerifyLimit / 1000)}s) ${stageSummary()}`));
+          }
+        } else {
+          const postVerifyLimit = isLarge ? 660_000 : 540_000;
+          if (nowTs - verifiedAt >= postVerifyLimit) {
+            settled = true;
+            clearTimeout(timer);
+            clearInterval(idleCheckTimer);
+            try { child.kill(); } catch {}
+            reject(new Error(`结算(onVerified后)超时(${Math.round(postVerifyLimit / 1000)}s) ${stageSummary()}`));
+          }
         }
-      }, 10_000);
+      }, 5_000);
 
       child.stderr.on("data", (d) => {
         errText += d.toString("utf8");
@@ -1768,8 +1801,14 @@ async function runMaster() {
       child.on("message", (msg) => {
         if (settled || !msg) return;
         if (msg.type === "stage" && msg.stage) {
+          const nowTs = Date.now();
+          stageDurations[currentStage] = Math.round((nowTs - stageStartedAt) / 1000);
           currentStage = String(msg.stage);
-          stageStartedAt = Date.now();
+          stageStartedAt = nowTs;
+          if (msg.verified && !verified) {
+            verified = true;
+            verifiedAt = nowTs;
+          }
         } else if (msg.type === "infer_ok") {
           settled = true;
           clearTimeout(timer);
@@ -1779,7 +1818,7 @@ async function runMaster() {
           settled = true;
           clearTimeout(timer);
           clearInterval(idleCheckTimer);
-          reject(new Error(`${msg.message || "代理推理失败"} ${stageTag()}`));
+          reject(new Error(`${msg.message || "代理推理失败"} ${stageSummary()}`));
         }
       });
 
@@ -1788,7 +1827,7 @@ async function runMaster() {
         settled = true;
         clearTimeout(timer);
         clearInterval(idleCheckTimer);
-        reject(new Error(`代理推理子进程退出(code=${code}) ${stageTag()}${errText ? ": " + errText.trim().split(/\r?\n/).pop() : ""}`));
+        reject(new Error(`代理推理子进程退出(code=${code}) ${stageSummary()}${errText ? ": " + errText.trim().split(/\r?\n/).pop() : ""}`));
       });
 
       child.on("error", (err) => {
@@ -1843,6 +1882,7 @@ async function runMaster() {
     return { fails, severeFails, coolMin };
   };
   const recordMinerSuccess = (miner) => {
+    minerBusyUntil.set(miner, Math.max(minerBusyUntil.get(miner) || 0, Date.now() + 30_000));
     const st = minerFailStats.get(miner);
     if (!st) return;
     if (st.fails <= 1 && st.severeFails <= 1) {
@@ -2405,6 +2445,7 @@ async function runMaster() {
           });
         }
         recordMinerSuccess(pick.miner);
+        recentInferOutcomes.push({ ts: Date.now(), isTimeout: false });
         masterLog(`${tag}${proxyTag}${srcTag}${doneTag} 推理结算成功! channelId=${res.channelId}`, true);
         await sleep(4_000);
         const finalInfo = await getOnChainFreeFlop(w.address);
@@ -2437,9 +2478,7 @@ async function runMaster() {
         scheduleRender();
       } catch (err) {
         const errText = formatErr(err);
-        if (spendFlop >= 3.5 && /代理推理超时\(900s\)/.test(errText)) {
-          largeTimeoutEvents.push(Date.now());
-        }
+        recentInferOutcomes.push({ ts: Date.now(), isTimeout: /超时|timeout/i.test(errText) });
         if (/cooperative settlement outcome unknown/i.test(errText)) {
           if (api) await api.disconnect().catch(() => {});
           masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 检测到 settlement outcome unknown，延迟 12s 自动复查链上状态...`, true);
@@ -2448,6 +2487,7 @@ async function runMaster() {
           syncWalletMetrics(w, recheck, false);
           if (recheck.reserved < 0.4 && (recheck.vouchers > status.vouchers || recheck.free < status.free - 0.3)) {
             recordMinerSuccess(pick.miner);
+        recentInferOutcomes.push({ ts: Date.now(), isTimeout: false });
             const nextRunAt = Date.now() + (24 * 3600 + 300) * 1000;
             w.status = "cooling";
             w.readyAt = nextRunAt;
@@ -2513,6 +2553,7 @@ async function runMaster() {
       if (acquiredProxyWid) busyInferIps.delete(acquiredProxyWid);
       activeInferCount--;
       scheduleRender();
+      setImmediate(dispatchInferenceSlots);
     }
   }
 
@@ -2761,7 +2802,7 @@ async function runMaster() {
   refreshAvailableMemory();
   setInterval(refreshAvailableMemory, 10_000);
 
-  setInterval(() => {
+  function dispatchInferenceSlots() {
     const { effectiveCap } = getInferConcurrencyState();
     if (activeInferCount >= effectiveCap || inferenceQueue.length === 0) return;
     const nowTs = Date.now();
@@ -2788,7 +2829,9 @@ async function runMaster() {
       launched++;
       runInferenceTask(item.walletIdx, isLargeDispatch);
     }
-  }, 1_500);
+  }
+
+  setInterval(dispatchInferenceSlots, 1_500);
 
   setInterval(recycleCoolingWallets, 60_000);
   setInterval(renderScreen, 1_000);
@@ -3192,7 +3235,7 @@ async function runInferWorker() {
   try {
     if (process.send) process.send({ type: "stage", stage: "建连RPC" });
     api = await connectInferRpc(payload.rpc, 45_000);
-    if (process.send) process.send({ type: "stage", stage: "开通道与推理" });
+    if (process.send) process.send({ type: "stage", stage: "开通道" });
     const res = await runDirectSession({
       api,
       signer: pair,
@@ -3203,6 +3246,9 @@ async function runInferWorker() {
       maxFlop: parseFlopToRaw(payload.spendFlop),
       maxTokens: Number(payload.maxTokens) || 128,
       via: payload.via || "force",
+      beforeOpen: async () => { if (process.send) process.send({ type: "stage", stage: "开通道" }); },
+      onPrepared: async () => { if (process.send) process.send({ type: "stage", stage: "推理" }); },
+      onVerified: async () => { if (process.send) process.send({ type: "stage", stage: "结算", verified: true }); },
       ...(payload.indexerUrl ? { indexerUrl: payload.indexerUrl } : {}),
       ...(payload.maxDurationSeconds ? { maxDurationSeconds: Number(payload.maxDurationSeconds) } : {}),
     });
