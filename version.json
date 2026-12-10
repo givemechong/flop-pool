@@ -1,16 +1,10 @@
 {
-  "version": "v4.5",
-  "urgency": "recommended",
-  "updatedAt": "2026-12-10T02:33:16+08:00",
-  "notes": "每钱包固定1主+2备用专属IP分配，消除靠前IP过载与靠后IP闲置",
+  "version": "v4.9",
+  "changelog": "v4.6-v4.9合并更新：1)内置跨平台动态程序化长/短Prompt生成器(防聚类+拉高G_n)；2)纯FLOPMesh+官方池调度(禁用不稳定自定义矿工)+高负载过滤+并发锁3；3)6h/24h阶梯长封熔断+600s安全超时+30s名额复查；4)保持force模式与小单避开14B/32B隔离",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "3be7fda90cac1c3872c91212227e87c4024803d2631cd98074e452452b08becd",
-      "bytes": 138593
-    },
-    "patch-sdk.mjs": {
-      "sha256": "f15f87d629aaa737d7a9386494b76e5b622af3de0857b9cc350e1862a30f0c03",
-      "bytes": 6721
+      "sha256": "c071f2bb6996d61c87dca1618089c8bb2b0c6101eeefe1b70795acb4ab0078d9",
+      "bytes": 130222
     },
     "custom_miners.txt": {
       "sha256": "47f1c35eed1ac1f0b7f9e8486167dcac590e575d114c0e5019abbd144b5a9166",

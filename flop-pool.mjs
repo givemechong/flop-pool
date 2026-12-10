@@ -9,6 +9,7 @@ import { ApiPromise, WsProvider } from "@polkadot/api";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady, mnemonicGenerate } from "@polkadot/util-crypto";
 import { u8aToHex } from "@polkadot/util";
+import { randomInt, randomBytes } from "node:crypto";
 import {
   claimTestnetAgentFunds,
   runDirectSession,
@@ -17,8 +18,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.5";
-const SCRIPT_CHANGELOG = "小单禁止占用14B/32B大模型矿工槽位 + 修复tierTag未定义调度异常";
+const SCRIPT_VERSION = "v4.9";
+const SCRIPT_CHANGELOG = "v4.6-v4.9合并更新：1)内置跨平台动态程序化长/短Prompt生成器(防聚类+拉高G_n)；2)纯FLOPMesh+官方池调度(禁用不稳定自定义矿工)+高负载过滤+并发锁3；3)6h/24h阶梯长封熔断+600s安全超时+30s名额复查；4)保持force模式与小单避开14B/32B隔离";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -45,95 +46,305 @@ const MAX_MINER_CONCURRENCY = 3;
 const MAX_TOTAL_INFERENCES = 6;
 const MIN_INFER_FLOP = 0.60;
 
-const LARGE_PROMPTS = [
-  "In the context of high-throughput WAN data transfers over variable-latency links, provide a comprehensive technical analysis of TCP congestion control comparing CUBIC and BBR: (1) core control-loop principles (loss-based cwnd vs. BtlBw/RTprop pacing), (2) state machine and phase transitions, (3) edge cases under shallow buffers, Wi-Fi jitter, and competing loss-based flows, (4) fairness and latency-throughput trade-offs, and (5) real-world CDN/datacenter tuning practices. /no_think",
-  "From a bioenergetics and systems-biology perspective, detail the complete biochemical process of oxygenic photosynthesis: (1) light-dependent reactions across Photosystem II, cytochrome b6f, and Photosystem I, (2) chemiosmotic ATP synthesis and NADPH generation, (3) the three phases of the Calvin-Benson cycle (carboxylation, reduction, regeneration), (4) photorespiration trade-offs under heat/drought stress, and (5) C4 and CAM evolutionary adaptations. /no_think",
-  "Acting as a database storage engine architect, compare B-tree and LSM-tree engines for write-heavy vs. read-heavy OLTP workloads: (1) on-disk page/SSTable layouts and WAL recovery, (2) read, write, and space amplification mechanics, (3) compaction strategies (size-tiered vs. leveled) and tail-latency spikes, (4) concurrency control and range-scan trade-offs, and (5) production tuning examples (e.g., InnoDB vs. RocksDB). /no_think",
-  "Analyze the civil and hydraulic engineering principles behind Roman aqueducts: (1) surveying and maintaining sub-percent gravity gradients over tens of kilometers, (2) inverted siphons, header tanks, and pressure management across valleys, (3) settling basins, castella distribution hubs, and flow-rate regulation, (4) material choices (opus caementicium, terracotta, lead) and mineral scaling maintenance, and (5) lessons for modern gravity-fed water infrastructure. /no_think",
-  "Provide an electrochemistry-focused breakdown of lithium-ion batteries: (1) intercalation physics and ion transport across cathode, separator, and anode during charge/discharge, (2) SEI layer formation and electrolyte stability windows, (3) primary degradation pathways (lithium plating, cathode cracking, transition-metal dissolution), (4) thermal runaway kinetics and BMS trade-offs, and (5) fast-charging engineering mitigations in EV packs. /no_think",
-  "Analyze the bullwhip effect in multi-echelon global supply chains: (1) mathematical drivers of demand-variance amplification from retail to raw suppliers, (2) operational causes (order batching, price promotions, rationing gaming, lead-time delays), (3) inventory vs. stockout cost trade-offs, (4) information-sharing and VMI/EDLP countermeasures, and (5) a concrete implementation blueprint for a semiconductor or FMCG supply network. /no_think",
-  "Deliver a protocol-level deep dive into HTTP/3 and QUIC: (1) UDP encapsulation, packet-header encryption, and elimination of TCP head-of-line blocking, (2) stream multiplexing, flow control, and 0-RTT/1-RTT cryptographic handshake mechanics, (3) connection migration via Connection IDs across NAT rebinding, (4) edge cases with middlebox UDP throttling and CPU overhead, and (5) deployment strategies for mobile-first edge proxies. /no_think",
-  "Explain CRISPR-Cas9 genome editing at the molecular and cellular engineering level: (1) PAM recognition, R-loop formation, and HNH/RuvC nuclease cleavage mechanics, (2) NHEJ vs. HDR DNA-repair pathway competition and cell-cycle constraints, (3) off-target cleavage determinants and high-fidelity Cas9 variants, (4) delivery vector trade-offs (AAV, LNP, RNP), and (5) clinical manufacturing and quality-control considerations. /no_think",
-  "Examine human sleep architecture and circadian neurobiology: (1) two-process model (Process S adenosine pressure vs. Process C SCN melatonin rhythm), (2) electrophysiological signatures of N1, N2, N3 slow-wave, and REM stages, (3) synaptic homeostasis and hippocampal-neocortical memory consolidation, (4) consequences of sleep debt and circadian misalignment, and (5) evidence-based clinical interventions for shift-work disorder. /no_think",
-  "Provide a cryptographic systems analysis of zk-SNARKs: (1) arithmetization from general programs to R1CS/Plonkish constraints, (2) polynomial commitment schemes (KZG vs. IPA/FRI) and trusted-setup trade-offs, (3) prover vs. verifier asymptotic complexity and memory bottlenecks, (4) soundness, zero-knowledge, and recursion edge cases, and (5) practical engineering patterns in L2 rollups and private identity proofs. /no_think",
-  "Explain the physical oceanography of global thermohaline circulation (AMOC): (1) density-driven deep-water formation via surface cooling and brine rejection, (2) geostrophic balance, upwelling zones, and heat/carbon transport budgets, (3) freshwater-forcing tipping points and hysteresis behavior, (4) paleoclimate evidence and coupled-model uncertainty, and (5) regional impacts on European temperatures, monsoons, and sea-level anomalies. /no_think",
-  "Analyze concert hall acoustic engineering for symphonic performance: (1) early lateral reflections, interaural cross-correlation, and envelopment, (2) Sabine/Eyring reverberation time (RT60) modeling across frequency bands, (3) quadratic-residue diffusers, canopy reflectors, and bass-trap placement, (4) trade-offs between clarity (C80) and warmth in shoebox vs. vineyard geometries, and (5) measurable commissioning tests for a 2,000-seat hall. /no_think",
-  "Walk through an optimizing compiler backend pipeline for modern superscalar CPUs: (1) SSA-form IR construction, dominance frontiers, and peephole/GVN passes, (2) loop-invariant code motion, vectorization, and alias-analysis limits, (3) instruction selection via DAG/tree pattern matching, (4) graph-coloring vs. linear-scan register allocation and spilling trade-offs, and (5) ABI calling-convention and PGO deployment in LLVM-style toolchains. /no_think",
-  "Evaluate urban heat island (UHI) thermodynamics and mitigation engineering: (1) surface energy balance (albedo, thermal admittance, canyon geometry, anthropogenic heat), (2) boundary-layer inversion and nocturnal cooling deficits, (3) comparative efficacy of cool roofs, urban forestry evapotranspiration, and permeable pavements, (4) winter heating penalty and maintenance trade-offs, and (5) municipal zoning and sensor-network validation. /no_think",
-  "Detail the food-chemistry and thermodynamics of specialty coffee roasting: (1) endothermic drying phase, Maillard reaction pathways, and Strecker aldehyde formation, (2) caramelization vs. pyrolysis and exothermic first/second crack transitions, (3) heat-transfer balance (convection vs. conduction) and bean-density effects, (4) roast-defect edge cases (baking, tipping, scorching), and (5) RoR-curve profiling for consistent espresso extraction. /no_think",
-  "Analyze behavioral economics in retail and institutional financial decision-making: (1) prospect theory value function, loss aversion, and reference-point adaptation, (2) anchoring, availability heuristic, and disposition effect mechanisms, (3) market-level anomalies (momentum, overreaction, volatility clustering), (4) debiasing guardrails vs. paternalistic friction trade-offs, and (5) practical portfolio-rebalancing and IPS rules. /no_think",
-  "Explain orbital mechanics for Earth-observation and communications constellations: (1) Keplerian elements, vis-viva equation, and delta-v budgets, (2) Hohmann vs. bi-elliptic transfers and plane-change inclination costs, (3) LEO sun-synchronous, MEO navigation, and GEO station-keeping perturbations (J2, drag, solar radiation), (4) collision-avoidance and deorbiting trade-offs, and (5) constellation phasing for continuous global coverage. /no_think",
-  "Detail the cellular and molecular mechanisms of human adaptive immunity: (1) V(D)J recombination and central tolerance in thymus and bone marrow, (2) MHC-I/II antigen presentation and T-cell co-stimulation checkpoints, (3) B-cell germinal-center affinity maturation and class-switch recombination, (4) exhaustion, autoimmunity, and cytokine-storm edge cases, and (5) engineering applications in CAR-T and bispecific antibodies. /no_think",
-  "Analyze industrial seawater reverse osmosis (SWRO) desalination plants: (1) osmotic pressure thermodynamics and polyamide thin-film composite membrane transport, (2) pretreatment (DAF, ultrafiltration) to prevent biofouling and scaling, (3) isobaric energy-recovery devices (PX) and specific-energy-consumption limits, (4) brine-disposal environmental trade-offs, and (5) operational CIP cleaning schedules and membrane replacement economics. /no_think",
-  "Explain modern multicore CPU memory hierarchies: (1) L1/L2/L3 cache geometry, set-associativity, VIPT indexing, and TLB shootdowns, (2) MESI/MOESI cache-coherence protocols and false-sharing bottlenecks, (3) hardware prefetching, store buffers, and memory-ordering models (TSO vs. weak), (4) NUMA latency and bandwidth saturation trade-offs, and (5) lock-free data-structure alignment techniques in low-latency systems. /no_think",
-  "Provide a geodynamic analysis of plate tectonics: (1) mantle convection, slab pull, and ridge push driving forces, (2) subduction-zone dehydration melting, arc volcanism, and megathrust seismicity, (3) mid-ocean ridge seafloor spreading and magnetic striping, (4) continental collision, delamination, andWilson-cycle edge cases, and (5) GNSS/InSAR geodetic monitoring of strain accumulation. /no_think",
-  "Analyze central bank monetary policy transmission mechanisms: (1) policy-rate corridors (IORB, ON RRP) and open-market liquidity operations, (2) yield-curve expectations, credit-channel lending, and exchange-rate pass-through, (3) zero-lower-bound constraints, QE/QT balance-sheet mechanics, and fiscal dominance risks, (4) inflation-output gap trade-offs and Taylor-rule limits, and (5) real-world communication and forward-guidance execution. /no_think",
-  "Explain the microbiology and biochemistry of artisan sourdough fermentation: (1) symbiotic metabolism between wild yeasts (Saccharomyces/Kazachstania) and heterofermentative lactic acid bacteria, (2) maltose partitioning, lactic-to-acetic acid ratios, and phytase activation, (3) gluten network proteolysis vs. gas-retention rheology, (4) temperature, hydration, and inoculation-rate edge cases, and (5) bakery-scale starter maintenance protocols. /no_think",
-  "Analyze the aerodynamics and control of utility-scale horizontal-axis wind turbines: (1) blade-element momentum theory, lift-to-drag optimization, and tip-speed ratio, (2) Betz limit derivation and wake-expansion losses, (3) collective/individual pitch control and generator-torque regions, (4) aeroelastic flutter, icing, and array-wake turbulence trade-offs, and (5) LIDAR-assisted feedforward load-mitigation in offshore turbines. /no_think",
-  "Detail long-haul optical fiber communications engineering: (1) step-index vs. graded-index total internal reflection and modal/chromatic dispersion, (2) DWDM channel grids, coherent QAM modulation, and DSP equalization, (3) EDFA erbium-doped amplification, ASE noise figure, and nonlinear Kerr/SPM limits, (4) fiber-cut restoration and latency-vs-reach trade-offs, and (5) submarine repeatered link budgeting. /no_think",
-  "Explain modern air traffic control (ATC) airspace management: (1) sectorization (tower, TRACON, en-route ARTCC) and RVSM vertical/lateral separation minima, (2) radar/ADS-B surveillance fusion and conflict-probe algorithms, (3) ILS/RNP instrument approaches and wake-turbulence spacing, (4) convective-weather rerouting and ground-delay program trade-offs, and (5) CPDLC datalink and trajectory-based operations in congested hubs. /no_think",
-  "Analyze Baroque counterpoint and voice-leading architecture: (1) species counterpoint rules, contrary/oblique motion, and tritone/parallel-fifth avoidance, (2) fugal exposition (subject, tonal/real answer, countersubject) and stretto mechanics, (3) dissonance treatment (suspensions, passing tones, appoggiaturas) and cadence hierarchies, (4) invertible counterpoint and harmonic-rhythm trade-offs, and (5) analytical breakdown of a Bach-style four-voice fugue. /no_think",
-  "Examine wildfire ecology and forest-management trade-offs: (1) fire-regime triangles (fuel, weather, topography) and pyro-ecophysiology of serotinous conifers, (2) ladder-fuel accumulation under decades of total fire suppression, (3) prescribed-burn prescriptions, mechanical thinning, and smoke-shed constraints, (4) biodiversity vs. wildland-urban-interface (WUI) protection trade-offs, and (5) satellite active-fire monitoring and fuel-moisture modeling. /no_think",
-  "Explain mRNA-LNP vaccine platform engineering: (1) 5'-cap, UTR optimization, N1-methylpseudouridine modification, and poly(A) tail design, (2) ionizable-lipid LNP self-assembly, endosomal escape, and innate-immune reactogenicity, (3) ribosome translation, MHC presentation, and germinal-center B-cell durability, (4) cold-chain stability and variant-update speed trade-offs, and (5) scalable in-vitro transcription and tangential-flow purification. /no_think",
-  "Analyze geothermal power-plant thermodynamics: (1) dry-steam, single/double-flash, and organic Rankine binary-cycle architectures, (2) reservoir enthalpy, non-condensable gas handling, and silica/calcite scaling chemistry, (3) reinjection pressure-maintenance and induced-seismicity edge cases, (4) baseload capacity-factor vs. exploration-drilling risk trade-offs, and (5) Enhanced Geothermal Systems (EGS) hydraulic stimulation design. /no_think",
-  "Provide a distributed-systems deep dive into the Raft consensus algorithm: (1) leader election, randomized election timeouts, and split-vote recovery, (2) log-replication invariants, commit-index safety, and Log Matching property, (3) network-partition, asymmetric-link, and stale-leader linearizability edge cases, (4) joint-consensus membership changes and log-compaction snapshot trade-offs, and (5) production optimizations (PreVote, ReadIndex, batching) in etcd/TiKV. /no_think",
-  "Analyze soil microbiome biogeochemistry in agroecosystems: (1) nitrogen fixation, nitrification, denitrification, and phosphorus solubilization pathways, (2) arbuscular mycorrhizal fungal hyphal networks and carbon-for-nutrient trade, (3) rhizosphere exudate signaling and aggregate-carbon stabilization, (4) tillage, synthetic-fertilizer, and drought-stress disruption edge cases, and (5) cover-cropping and bio-inoculant field-trial design. /no_think",
-  "Explain dual-polarization Doppler weather radar physics: (1) pulse-repetition frequency (PRF), range-folding vs. Nyquist velocity ambiguity trade-offs, (2) reflectivity (Z), radial velocity (V), spectrum width, and ZDR/KDP hydrometeor classification, (3) mesocyclone rotational couplets, hook echoes, and tornado debris signatures, (4) beam-blockage, bright-band, and ground-clutter edge cases, and (5) phased-array radar scanning for rapid severe-storm warnings. /no_think",
-  "Detail high-fire ceramic glaze chemistry and kiln-atmosphere engineering: (1) Seger unity molecular formula (silica glass-formers, alumina stabilizers, alkali/alkaline-earth fluxes), (2) eutectic melting behavior and thermal-expansion crazing/shivering control, (3) oxidation vs. reduction firing effects on iron, copper, and cobalt chromophores, (4) crawling, pinholing, and devitrification edge cases, and (5) cone-pack and pyrometer firing-schedule design. /no_think",
-  "Analyze Kubernetes-style container orchestration internals: (1) control-plane reconciliation loops (API server, etcd watch, scheduler filtering/scoring), (2) Linux cgroups v2, namespaces, and overlayfs runtime isolation, (3) CNI packet-forwarding, kube-proxy/eBPF service discovery, and readiness-probe rolling updates, (4) thundering-herd, OOM-kill, and split-brain edge cases, and (5) multi-zone PDB/HPA autoscaling in production clusters. /no_think",
-  "Examine Gothic cathedral structural engineering: (1) load-path mechanics of pointed arches vs. semicircular Romanesque arches, (2) quadripartite/sexpartite ribbed vaults concentrating thrust onto piers, (3) flying buttress geometry, pinnacle dead-load stabilization, and wind-load resistance, (4) mortar-curing creep, foundation-settlement, and clerestory-glazing trade-offs, and (5) laser-scan structural-health monitoring in historic preservation. /no_think",
-  "Analyze coral-holobiont physiology and bleaching dynamics: (1) dinoflagellate (Symbiodiniaceae) photosynthate translocation and host nitrogen-limitation control, (2) thermal/irradiance photoinhibition, ROS accumulation, and symbiont expulsion cascade, (3) ocean acidification impacts on aragonite saturation and calcification energetics, (4) heat-tolerant clade shuffling vs. growth-rate trade-offs, and (5) reef-restoration microfragmentation and shading trials. /no_think",
-  "Provide a cryptographic and performance breakdown of TLS 1.3: (1) ephemeral ECDHE key exchange, HKDF key-schedule derivation, and elimination of static RSA, (2) AEAD cipher suites (AES-GCM, ChaCha20-Poly1305) and record-layer nonce construction, (3) 1-RTT handshake, PSK 0-RTT replay-attack risks, and encrypted server certificates, (4) downgrade-protection sentinels and middlebox-compatibility trade-offs, and (5) session-ticket rotation in global load balancers. /no_think",
-  "Compare pumped-storage hydroelectricity (PSH) and grid-scale LFP battery energy storage (BESS): (1) round-trip efficiency, ramp-rate response, and synchronous inertia mechanics, (2) capital-cost scaling, reservoir siting, and 4-hour vs. 12-hour duration economics, (3) evaporation, cavitation, and battery-degradation/thermal-management edge cases, (4) black-start capability and frequency-regulation revenue stacking, and (5) hybrid hydro-BESS dispatch optimization. /no_think",
-  "Analyze evidence-based typography and legibility engineering across print and HiDPI screens: (1) saccadic eye-movement mechanics, parafoveal preview, and x-height/counter-form recognition, (2) kerning, tracking, measure (characters per line), and leading-ratio optimization, (3) subpixel rendering, font-hinting, and variable-font optical sizing, (4) dark-mode halation, dyslexia-friendly spacing, and WCAG contrast trade-offs, and (5) design-system token standardization. /no_think",
+const pick = (arr) => arr[randomInt(0, arr.length)];
+const sampleN = (arr, n) => {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = randomInt(0, i + 1);
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, Math.min(n, copy.length));
+};
+const randFloat = (min, max, decimals = 2) => {
+  const factor = 10 ** decimals;
+  return (randomInt(Math.round(min * factor), Math.round(max * factor) + 1) / factor).toFixed(decimals);
+};
+const randHex = (bytes = 4) => randomBytes(bytes).toString("hex");
+const countWords = (str) => String(str || "").trim().split(/\s+/).filter(Boolean).length;
+
+const PERSONAS = [
+  "Acting as a Principal Systems Architect",
+  "From the perspective of a Staff Site Reliability Engineer",
+  "You are a Senior Infrastructure & Performance Engineer",
+  "Stepping in as a Lead Distributed Systems Reviewer",
+  "In the role of a Principal Security & Risk Analyst",
+  "As a Staff Backend & Data Platform Engineer",
 ];
 
-const SMALL_PROMPTS = [
-  "Explain how DNS resolution translates a domain name into an IP address, covering: (1) recursive resolver vs. root/TLD/authoritative queries, and (2) how TTL caching reduces lookup latency. /no_think",
-  "Compare symmetric and asymmetric encryption by explaining: (1) how key sharing differs between AES and RSA/ECC, and (2) why real protocols combine both in hybrid handshakes. /no_think",
-  "Explain why the sky appears blue at midday and reddish at sunset, covering: (1) Rayleigh scattering dependence on wavelength, and (2) how atmospheric path length changes at low solar angles. /no_think",
-  "Describe how a relational database B-tree index accelerates queries, covering: (1) balanced tree traversal vs. full table scan, and (2) the write-amplification trade-off on INSERT/UPDATE. /no_think",
-  "Explain compound interest and compounding frequency by detailing: (1) how interest-on-interest creates exponential growth, and (2) why daily vs. annual compounding changes the effective yield. /no_think",
-  "Summarize how a heat pump heats and cools a building, covering: (1) refrigerant phase-change heat absorption/rejection, and (2) why COP exceeds 100% efficiency compared to resistive heaters. /no_think",
-  "Compare HTTP GET and POST requests by explaining: (1) idempotency, caching, and parameter placement, and (2) when each method is appropriate in RESTful APIs. /no_think",
-  "Describe how vaccine herd immunity protects a community, covering: (1) interruption of transmission chains via the R0 threshold, and (2) why immunocompromised individuals depend on high coverage. /no_think",
-  "Explain ocean tides by covering: (1) lunar/solar gravitational gradients and Earth's rotation, and (2) why spring tides exceed neap tides during syzygy vs. quadrature. /no_think",
-  "Summarize mitochondrial energy production by explaining: (1) the electron transport chain and proton gradient, and (2) how ATP synthase converts that gradient into cellular ATP. /no_think",
-  "Explain automatic garbage collection in managed languages, covering: (1) reachability tracing from GC roots, and (2) the throughput vs. stop-the-world pause-time trade-off. /no_think",
-  "Describe how aircraft wings generate lift, covering: (1) angle-of-attack airflow deflection and pressure differential, and (2) why exceeding the critical angle triggers an aerodynamic stall. /no_think",
-  "Explain opportunity cost in economics by detailing: (1) the value of the next-best forgone alternative, and (2) a concrete example comparing capital allocation or time-use choices. /no_think",
-  "Summarize how public-key digital signatures work, covering: (1) hashing and signing with a private key, and (2) how anyone verifies integrity and non-repudiation with the public key. /no_think",
-  "Explain why road salt melts ice, covering: (1) freezing-point depression via solute disruption of crystal formation, and (2) why sodium chloride loses effectiveness in extreme sub-zero cold. /no_think",
-  "Compare RAM and NVMe SSD storage by explaining: (1) volatility, latency, and cell physics (DRAM capacitors vs. NAND floating gates), and (2) why operating systems use both in a hierarchy. /no_think",
-  "Explain the atmospheric greenhouse effect, covering: (1) transparency to incoming shortwave sunlight vs. absorption of outgoing longwave infrared, and (2) radiative re-emission warming the surface. /no_think",
-  "Summarize how a Content Delivery Network (CDN) speeds up websites, covering: (1) geographic edge caching and Anycast routing, and (2) origin-server offload during traffic spikes. /no_think",
-  "Explain how yeast leavens bread dough, covering: (1) anaerobic fermentation converting sugars into CO2 and ethanol, and (2) how the elastic gluten network traps gas bubbles during proofing. /no_think",
-  "Compare unit testing and integration testing by explaining: (1) isolation with mocks vs. verifying real component boundaries, and (2) how both fit into the testing pyramid. /no_think",
-  "Explain how GPS determines position, covering: (1) time-of-flight ranging from at least four satellites, and (2) why a fourth satellite is required to solve receiver clock bias. /no_think",
-  "Contrast weather and climate by explaining: (1) short-term atmospheric state vs. 30-year statistical distributions, and (2) why chaotic weather limits 14-day forecasts while climate trends remain predictable. /no_think",
-  "Explain cryptographic hash functions by covering: (1) deterministic fixed-length digests and avalanche effect, and (2) why collision resistance is critical for data integrity. /no_think",
-  "Describe how active noise-canceling headphones work, covering: (1) external microphones sampling ambient waves, and (2) phase-inverted speaker output creating destructive interference. /no_think",
-  "Explain leaf color changes in autumn, covering: (1) chlorophyll's role in light absorption and its breakdown as days shorten, and (2) why underlying carotenoids and newly formed anthocyanins become visible. /no_think",
-  "Summarize how load balancers distribute backend traffic, covering: (1) algorithms like round-robin and least-connections, and (2) how health checks automatically isolate failed instances. /no_think",
-  "Explain why astronauts float in low Earth orbit, covering: (1) why Earth's gravity is still ~90% as strong at ISS altitude, and (2) how continuous tangential free-fall creates weightlessness. /no_think",
-  "Describe milk pasteurization by explaining: (1) targeted heat-time curves (HTST) that inactivate pathogens, and (2) why it preserves flavor and nutrients better than ultra-high-temperature boiling. /no_think",
-  "Compare concurrency and parallelism in computing, covering: (1) interleaving multiple tasks on one core vs. simultaneous execution on multiple cores, and (2) a practical I/O-bound vs. CPU-bound example. /no_think",
-  "Summarize P-waves and S-waves in earthquakes, covering: (1) compressional vs. shear wave propagation speeds, and (2) how arrival-time differences let seismologists triangulate the epicenter. /no_think",
-  "Explain inflation and the Consumer Price Index (CPI), covering: (1) sustained erosion of purchasing power across a basket of goods, and (2) why basket weighting and substitution bias matter. /no_think",
-  "Describe how solar PV panels generate electricity, covering: (1) photon excitation of electron-hole pairs across a silicon p-n junction, and (2) why an inverter is needed for AC grid integration. /no_think",
-  "Explain why stainless steel resists corrosion, covering: (1) chromium alloying forming a self-healing passive Cr2O3 oxide film, and (2) why chloride-rich environments can still cause pitting. /no_think",
-  "Summarize how two-factor authentication (2FA) hardens accounts, covering: (1) combining knowledge (password) with possession (TOTP/FIDO2), and (2) why hardware security keys resist phishing better than SMS. /no_think",
-  "Explain bee pollination and agricultural yield, covering: (1) pollen transfer between anthers and stigmas during nectar foraging, and (2) why cross-pollination improves fruit set and genetic diversity. /no_think",
-  "Describe how a thermostat maintains room temperature, covering: (1) negative-feedback sensing against a setpoint, and (2) how hysteresis deadbands prevent rapid HVAC short-cycling. /no_think",
-  "Compare lossless and lossy compression by explaining: (1) exact bit-level reconstruction (FLAC/ZIP) vs. discarding perceptually redundant data (JPEG/MP3), and (2) when each is preferred. /no_think",
-  "Summarize how coral reefs protect coastlines, covering: (1) wave-energy dissipation across shallow reef crests, and (2) why reef degradation increases coastal flooding and beach erosion. /no_think",
-  "Explain capillary action in plants, covering: (1) water-molecule cohesion and adhesion to hydrophilic xylem walls, and (2) how surface tension works alongside transpiration pull. /no_think",
-  "Describe the role of a reverse proxy in web architecture, covering: (1) TLS termination, request routing, and static caching, and (2) how it shields backend application servers from direct exposure. /no_think",
+const OPENERS = [
+  "examine the following production telemetry and technical specification carefully.",
+  "review the captured runtime artifacts and operational context below.",
+  "audit the attached system snapshot, metrics, and configuration details.",
+  "analyze the real-world engineering dataset and incident evidence provided here.",
+  "evaluate the production trace and architecture parameters detailed below.",
 ];
+
+const ANGLES = [
+  "Focus on root-cause isolation, cascading failure paths, and concrete remediation steps.",
+  "Prioritize quantitative risk assessment, bottleneck attribution, and actionable fixes.",
+  "Deliver an executive-ready technical post-mortem with exact configuration/code changes.",
+  "Construct a structured risk matrix, trade-off comparison, and phased hardening plan.",
+  "Identify hidden concurrency or scaling hazards and provide production-grade refactoring.",
+];
+
+const CLOSERS = [
+  "Keep your analysis grounded in the exact numbers and identifiers above, targeting 400-500 words.",
+  "Reference specific metrics and symbols from the context; write a clear 400-500 word response.",
+  "Avoid generic advice—cite the observed values directly and aim for roughly 400-500 words.",
+  "Structure your findings into numbered sections totaling approximately 400-500 words.",
+];
+
+function wrapPrompt(bodyLines, extraPoolFn, questions) {
+  const header = `${pick(PERSONAS)}, ${pick(OPENERS)} ${pick(ANGLES)}`;
+  const footer = `${questions.map((q, i) => `${i + 1}. ${q}`).join("\n")}\n\n${pick(CLOSERS)} /no_think`;
+
+  const lines = [...bodyLines];
+  let prompt = `${header}\n\n${lines.join("\n")}\n\nQuestions:\n${footer}`;
+  let words = countWords(prompt);
+
+  let guard = 0;
+  while (words < 1140 && guard < 250) {
+    lines.push(extraPoolFn(guard));
+    prompt = `${header}\n\n${lines.join("\n")}\n\nQuestions:\n${footer}`;
+    words = countWords(prompt);
+    guard++;
+  }
+  while (words > 1560 && lines.length > 20) {
+    lines.pop();
+    prompt = `${header}\n\n${lines.join("\n")}\n\nQuestions:\n${footer}`;
+    words = countWords(prompt);
+  }
+  return prompt;
+}
+
+function genIncidentLogs() {
+  const cluster = `prod-${pick(["us-east-1", "eu-central-1", "ap-southeast-1", "us-west-2"])}-eks-${randomInt(1, 9)}`;
+  const svcA = pick(["auth-gateway", "checkout-api", "ledger-core", "edge-router"]);
+  const svcB = pick(["redis-session", "pg-primary", "kafka-ingest", "grpc-scorer"]);
+  const baseTs = Date.now() - randomInt(3600, 86400) * 1000;
+  const lineCount = randomInt(80, 105);
+
+  const mkLog = (i) => {
+    const ts = new Date(baseTs + i * randomInt(180, 950)).toISOString();
+    const pod = `${svcA}-${randHex(3)}-${randHex(2)}`;
+    const lat = randomInt(12, 11800);
+    const code = pick([200, 200, 429, 502, 503, 504]);
+    const err = code >= 500
+      ? pick(["ECONNRESET", "ETIMEDOUT", "upstream_reset_before_response_started", "pool_exhausted", "DEADLINE_EXCEEDED"])
+      : "ok";
+    return `${ts} level=${code >= 500 ? "ERROR" : "WARN"} cluster=${cluster} pod=${pod} upstream=${svcB} status=${code} latency_ms=${lat} trace=${randHex(6)} msg="${err} retry=${randomInt(0, 4)} queue_depth=${randomInt(40, 1900)}"`;
+  };
+
+  const body = [
+    `Incident Snapshot: Cluster=${cluster}, Primary=${svcA}, Dependency=${svcB}, PeakRPS=${randomInt(18000, 95000)}`,
+    "--- Captured Log Stream ---",
+  ];
+  for (let i = 0; i < lineCount; i++) body.push(mkLog(i));
+
+  return wrapPrompt(body, (idx) => mkLog(lineCount + idx), [
+    `Pinpoint the primary failure trigger between ${svcA} and ${svcB} based on the latency and status transitions.`,
+    "Explain how retry amplification and queue-depth growth contributed to the cascading degradation.",
+    "Propose exact circuit-breaker, timeout, and connection-pool parameters to isolate future faults.",
+    "Define canary-rollout abort thresholds that would catch this regression within 2 minutes.",
+  ]);
+}
+
+function genDataTableAnalysis() {
+  const org = `${pick(["Apex", "Nova", "Vanguard", "Pulse", "Stratos", "Meridian"])}-${pick(["Cloud", "Protocol", "Labs", "Finance"])}`;
+  const currency = pick(["USD", "USDC", "EUR"]);
+  const regions = sampleN(["NA-Enterprise", "EU-MidMarket", "APAC-Growth", "LATAM-SMB", "Self-Serve", "Institutional"], 4);
+
+  const mkRow = (q, seg) => {
+    const rev = randomInt(450, 4800);
+    const gm = randFloat(58, 84, 1);
+    const ndr = randomInt(88, 124);
+    const cac = randomInt(1200, 18500);
+    const churn = randFloat(1.1, 8.9, 1);
+    const slippage = randFloat(0.05, 1.45, 2);
+    return `| ${q} | ${seg} | ${rev}k ${currency} | ${gm}% | ${ndr}% | ${cac} ${currency} | ${churn}% | ${slippage}% |`;
+  };
+
+  const body = [
+    `Organization: ${org} | Reporting Currency: ${currency} | Audit Window: Q1-Q4`,
+    "| Quarter | Segment | Net Revenue / TVL | Gross Margin | NDR | Blended CAC | Monthly Churn | Execution Slippage |",
+    "|---|---|---:|---:|---:|---:|---:|---:|",
+  ];
+  for (const q of ["Q1", "Q2", "Q3", "Q4"]) {
+    for (const seg of regions) body.push(mkRow(q, seg));
+  }
+
+  return wrapPrompt(
+    body,
+    (idx) => mkRow(`M${(idx % 12) + 1}`, pick(regions)),
+    [
+      "Diagnose which segment drives the sharpest margin compression and retention decay across Q1-Q4.",
+      "Calculate the implied CAC payback pressure and identify unsustainable acquisition channels.",
+      "Recommend three concrete pricing, packaging, or fee-tier adjustments for the next quarter.",
+      "Specify the top two leading indicators leadership should track weekly to verify recovery.",
+    ]
+  );
+}
+
+function genSqlTuning() {
+  const db = pick(["PostgreSQL 15.6", "PostgreSQL 16.2", "MySQL 8.0.36"]);
+  const tblA = pick(["ledger_entries", "order_events", "settlement_txs", "telemetry_spans"]);
+  const tblB = pick(["accounts", "merchants", "wallets", "tenants"]);
+  const rowsA = `${randomInt(85, 650)}M`;
+  const rowsB = `${randomInt(2, 25)}M`;
+
+  const body = [
+    `Database Engine: ${db} | vCPU: ${pick([16, 32, 64])} | RAM: ${pick([64, 128, 256])}GB | IOPS Cap: ${randomInt(12000, 45000)}`,
+    `Table ${tblA} (${rowsA} rows): (id BIGINT PK, ref_id UUID, owner_id BIGINT, status SMALLINT, amount NUMERIC(18,6), created_at TIMESTAMPTZ, payload JSONB)`,
+    `Existing Indexes on ${tblA}: PRIMARY KEY (id), idx_owner_status (owner_id, status)`,
+    `Table ${tblB} (${rowsB} rows): (id BIGINT PK, region VARCHAR(16), tier SMALLINT, updated_at TIMESTAMPTZ)`,
+    `Slow Query (p99 = ${randomInt(4200, 18500)}ms, called ${randomInt(120, 600)}/min):`,
+    `SELECT a.owner_id, b.region, COUNT(*), SUM(a.amount) FROM ${tblA} a JOIN ${tblB} b ON a.owner_id = b.id WHERE a.status IN (1, 2) AND a.created_at >= NOW() - INTERVAL '14 days' AND b.region = '${pick(["us-east", "eu-west", "ap-sg"])}' GROUP BY a.owner_id, b.region ORDER BY SUM(a.amount) DESC LIMIT 50;`,
+    `EXPLAIN ANALYZE Highlights: Seq Scan on ${tblA} (actual time=12.4..${randomInt(4100, 16000)}ms rows=${randomInt(1200000, 9500000)}), Temp Disk Spill=${randomInt(250, 1800)}MB, Shared Buffers Hit=${randFloat(61, 88, 1)}%.`,
+  ];
+
+  const extraNotes = (idx) =>
+    `Diagnostic Sample #${idx + 1}: worker_pid=${randomInt(1000, 9999)} wait_event=${pick(["IO:DataFileRead", "LWLock:BufferMapping", "CPU:HashAgg"])} temp_files=${randomInt(2, 18)} dirty_pages=${randomInt(400, 9000)} checkpoint_sync_ms=${randomInt(80, 1400)}.`;
+
+  return wrapPrompt(body, extraNotes, [
+    "Explain why the planner chose a Sequential Scan and spilled temp files to disk.",
+    "Design the exact composite/partial index(es) and partitioning strategy for " + tblA + ".",
+    "Rewrite the query or propose a pre-aggregated materialized view / summary table to cut p99 below 50ms.",
+    "Recommend memory/planner parameter adjustments (work_mem, effective_cache_size, max_parallel_workers_per_gather).",
+  ]);
+}
+
+function genProtocolRisk() {
+  const proto = `${pick(["Aegis", "Helios", "Chronos", "Kinetix", "Solstice"])}-${pick(["Lend", "Perp", "Vault"])}`;
+  const assets = sampleN(["WETH", "WBTC", "SOL", "ARB", "OP", "AVAX", "LINK"], 4);
+
+  const body = [
+    `Protocol: ${proto} | Chain: ${pick(["Ethereum Mainnet", "Arbitrum One", "Base", "Optimism"])} | Total TVL: ${randomInt(45, 420)}M`,
+    "Risk Parameter Matrix:",
+    "| Asset | Collateral Factor (LTV) | Liq Threshold | Liq Bonus | Oracle Heartbeat | 2% DEX Depth | Open Interest |",
+    "|---|---:|---:|---:|---:|---:|---:|",
+  ];
+  for (const a of assets) {
+    body.push(`| ${a} | ${randomInt(65, 85)}% | ${randomInt(75, 90)}% | ${randomInt(4, 12)}% | ${randomInt(60, 3600)}s | ${randFloat(1.2, 18.5, 1)}M | ${randomInt(8, 95)}M |`);
+  }
+  body.push(`Stress Scenario: ${randomInt(28, 45)}% spot drawdown over ${randomInt(12, 45)} minutes with L1 gas spiking to ${randomInt(150, 480)} gwei.`);
+
+  const extraStress = (idx) =>
+    `Whale Cohort #${idx + 1}: wallet=0x${randHex(4)}..${randHex(2)} asset=${pick(assets)} collateral=${randFloat(0.8, 12.5, 2)}M health_factor=${randFloat(1.01, 1.18, 2)} est_liq_slippage=${randFloat(1.5, 9.8, 2)}%.`;
+
+  return wrapPrompt(body, extraStress, [
+    "Identify which asset pool carries the highest bad-debt risk under the simulated drawdown and gas spike.",
+    "Evaluate whether the current Liquidation Bonus and 2% DEX Depth can absorb cascading liquidations.",
+    "Propose dynamic LTV caps, oracle staleness circuit-breakers, and borrow-cap adjustments.",
+    "Outline an emergency governance/guardian response playbook for extreme volatility.",
+  ]);
+}
+
+function genModularCodeAudit() {
+  const lang = pick(["JavaScript", "Python", "Go"]);
+  const svc = `${pick(["Token", "Rate", "Session", "Cache", "Queue"])}${pick(["Guard", "Broker", "Engine", "Relay"])}`;
+  const port = randomInt(7000, 9999);
+  const ttl = randomInt(15, 300);
+
+  const jsMods = [
+    `class ${svc}Limiter { constructor(limit=${randomInt(50, 500)}) { this.map = new Map(); this.limit = limit; } allow(k) { const v = (this.map.get(k) || 0) + 1; this.map.set(k, v); return v <= this.limit; } }`,
+    `async function fetchWithRetry(url, tries=${randomInt(2, 5)}) { for (let i=0;i<tries;i++) { try { const r = await fetch(url); return await r.json(); } catch (e) { if (i===tries-1) throw e; } } }`,
+    `const inflight = new Map(); async function dedupe(key, fn) { if (inflight.has(key)) return inflight.get(key); const p = fn(); inflight.set(key, p); return p; }`,
+    `function verifySig(secret, body, sig) { const expected = crypto.createHmac("sha256", secret).update(body).digest("hex"); return expected === sig; }`,
+  ];
+  const pyMods = [
+    `class ${svc}Cache:\n    def __init__(self, ttl=${ttl}):\n        self.store = {}\n        self.ttl = ttl\n    def get(self, k):\n        return self.store.get(k)\n    def set(self, k, v):\n        self.store[k] = (v, time.time() + self.ttl)`,
+    `def process_batch(items, lock=threading.Lock()):\n    results = []\n    for item in items:\n        results.append(requests.post(f"http://127.0.0.1:${port}/run", json=item).json())\n    return results`,
+    `def verify_hmac(secret: bytes, payload: bytes, sig: str) -> bool:\n    mac = hmac.new(secret, payload, hashlib.sha256).hexdigest()\n    return mac == sig`,
+    `async def worker(q):\n    while True:\n        job = await q.get()\n        await handle(job)\n        q.task_done()`,
+  ];
+  const goMods = [
+    `type ${svc}Store struct { mu sync.Mutex; data map[string]int }\nfunc (s *${svc}Store) Inc(k string) int { s.data[k]++; return s.data[k] }`,
+    `func postWebhook(url string, body []byte) error { resp, err := http.Post(url, "application/json", bytes.NewReader(body)); if err != nil { return err }; return resp.Body.Close() }`,
+    `func verifyToken(a, b string) bool { return a == b }`,
+    `func spawnWorkers(jobs <-chan string) { for j := range jobs { go func() { process(j) }() } }`,
+  ];
+
+  const mods = lang === "JavaScript" ? jsMods : lang === "Python" ? pyMods : goMods;
+  const chosen = sampleN(mods, randomInt(3, 4));
+  const body = [
+    `Language: ${lang} | Service: ${svc} | Listen Port: ${port} | Cache TTL: ${ttl}s`,
+    "--- Extracted Production Modules ---",
+    ...chosen,
+  ];
+
+  return wrapPrompt(
+    body,
+    (idx) => `Runtime Observation #${idx + 1}: goroutine/heap_growth=${randomInt(12, 180)}MB/hr, p99_lock_wait=${randomInt(15, 420)}ms, timeout_rate=${randFloat(0.4, 6.5, 2)}%.`,
+    [
+      "Identify all concurrency races, memory leaks, and timing-attack or security flaws in the modules above.",
+      "Explain how each defect manifests under burst traffic or partial downstream failure.",
+      "Provide concrete refactored code fixes for the two highest-severity bugs.",
+      "Recommend automated tests (race detector, property tests, or load assertions) to prevent regressions.",
+    ]
+  );
+}
+
+function genArchitectureRfc() {
+  const qps = randomInt(25000, 180000);
+  const sla = pick(["99.95%", "99.99%", "99.995%"]);
+  const budget = randomInt(18, 95);
+  const regions = sampleN(["us-east-1", "eu-central-1", "ap-northeast-1", "us-west-2"], 3).join(", ");
+
+  const body = [
+    `Architecture RFC: Multi-Region Event & State Platform | Peak QPS: ${qps} | Target SLA: ${sla} | Monthly Infra Budget: ${budget}k | Regions: ${regions}`,
+    `Data Volume: ${randomInt(15, 120)} TB hot state, ${randomInt(2, 14)} TB/day append-only telemetry, 90-day compliance retention.`,
+    "Candidate Option A: Active-Active CockroachDB / Spanner-style distributed SQL + Kafka regional mirroring.",
+    "Candidate Option B: Regional PostgreSQL shards (Citrix/Citus) + ClickHouse analytical sink + async CDC replication.",
+    "Candidate Option C: DynamoDB Global Tables for hot KV state + S3/Iceberg + Trino for analytical queries.",
+  ];
+
+  const extraConstraint = (idx) =>
+    `Stakeholder Constraint #${idx + 1}: team_size=${randomInt(4, 18)} engineers, max_rpo_sec=${pick([0, 5, 30])}, max_rto_min=${pick([1, 5, 15])}, cross_region_egress_cost=${randFloat(0.02, 0.09, 2)}/GB.`;
+
+  return wrapPrompt(body, extraConstraint, [
+    "Compare Options A, B, and C against the QPS, SLA, budget, and multi-region compliance constraints.",
+    "Identify the biggest operational bottleneck or hidden cost in each candidate.",
+    "Recommend a single winning architecture with a 3-phase migration roadmap.",
+    "Specify the top three failure-mode drills (chaos tests) required before production cutover.",
+  ]);
+}
+
+const LARGE_GENERATORS = [
+  genIncidentLogs,
+  genDataTableAnalysis,
+  genSqlTuning,
+  genProtocolRisk,
+  genModularCodeAudit,
+  genArchitectureRfc,
+];
+
+function generateLargePrompt() {
+  const gen = pick(LARGE_GENERATORS);
+  return gen();
+}
+
+const SMALL_TOPICS = [
+  () => `Explain how ${pick(["B-tree", "LSM-tree", "Hash", "GIN"])} indexing in ${pick(["PostgreSQL", "MySQL", "RocksDB"])} handles ${randomInt(10, 95)}% write-heavy workloads, focusing on (1) lookup vs. write amplification and (2) compaction/vacuum overhead.`,
+  () => `Compare ${pick(["TLS 1.3 0-RTT", "QUIC connection migration", "HTTP/3 stream multiplexing"])} against ${pick(["TLS 1.2", "TCP+HTTP/2"])} when packet loss hits ${randFloat(0.5, 4.5, 1)}%, covering latency and security trade-offs.`,
+  () => `In a ${randomInt(3, 9)}-node ${pick(["Raft", "Paxos", "etcd"])} cluster with ${randomInt(15, 120)}ms RTT, explain (1) leader-election timeout tuning and (2) why split-brain is prevented during a network partition.`,
+  () => `Analyze how ${pick(["token-bucket", "leaky-bucket", "sliding-window log"])} rate limiting at ${randomInt(1000, 50000)} RPS behaves under burst traffic, detailing memory footprint and Redis atomicity.`,
+  () => `Explain why ${pick(["EIP-1559 base fee", "AMM constant-product slippage", "Chainlink TWAP heartbeat"])} matters when block gas spikes ${randomInt(2, 10)}x, covering user execution and MEV impact.`,
+  () => `Describe how ${pick(["Kubernetes HPA", "Envoy circuit breaking", "Redis Cluster hash slots"])} prevents cascading overload when downstream p99 latency jumps from ${randomInt(15, 40)}ms to ${randomInt(400, 1500)}ms.`,
+];
+
+function generateSmallPrompt() {
+  const core = pick(SMALL_TOPICS)();
+  const style = pick([
+    "Keep the explanation concise and technical.",
+    "Provide a clear, two-part engineering answer.",
+    "Summarize the key mechanisms in plain technical terms.",
+    "Focus on practical production trade-offs.",
+  ]);
+  return `${core} ${style} /no_think`;
+}
 
 function pickRandomPrompt(isLarge) {
-  const pool = isLarge ? LARGE_PROMPTS : SMALL_PROMPTS;
-  return pool[Math.floor(Math.random() * pool.length)];
+  return isLarge ? generateLargePrompt() : generateSmallPrompt();
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1499,7 +1710,7 @@ async function runMaster() {
     return null;
   };
 
-  const runProxiedInferenceInChild = (proxyUrl, payload, timeoutMs = 900_000) =>
+  const runProxiedInferenceInChild = (proxyUrl, payload, timeoutMs = 600_000) =>
     new Promise((resolve, reject) => {
       let settled = false;
       let errText = "";
@@ -1573,14 +1784,22 @@ async function runMaster() {
   const recordMinerFailure = (miner, errText = "") => {
     const nowTs = Date.now();
     const prev = minerFailStats.get(miner) || { fails: 0, lastFailAt: nowTs, severeFails: 0 };
-    const elapsedMin = (nowTs - prev.lastFailAt) / 60_000;
-    const baseFails = elapsedMin >= 90 ? 0 : prev.fails;
-    const baseSevere = elapsedMin >= 90 ? 0 : prev.severeFails;
+    const busyUntil = minerBusyUntil.get(miner) || 0;
+    const shouldReset = nowTs > busyUntil + 90 * 60 * 1000 && (nowTs - prev.lastFailAt) / 60_000 >= 90;
+    const baseFails = shouldReset ? 0 : prev.fails;
+    const baseSevere = shouldReset ? 0 : prev.severeFails;
     const isSevere = /timeout|timed out|expireForceOpen|channel|unsettled|acknowledgement|402|403/i.test(errText);
     const fails = baseFails + 1;
     const severeFails = baseSevere + (isSevere ? 1 : 0);
     minerFailStats.set(miner, { fails, lastFailAt: nowTs, severeFails });
-    const coolMin = Math.min(60, (isSevere ? 15 : 8) * Math.pow(2, Math.min(3, fails - 1)));
+    let coolMin;
+    if (fails >= 10) {
+      coolMin = 24 * 60;
+    } else if (fails >= 5) {
+      coolMin = 6 * 60;
+    } else {
+      coolMin = Math.min(60, (isSevere ? 15 : 8) * Math.pow(2, Math.min(3, fails - 1)));
+    }
     minerBusyUntil.set(miner, nowTs + coolMin * 60 * 1000);
     return { fails, severeFails, coolMin };
   };
@@ -1608,8 +1827,6 @@ async function runMaster() {
     const lists = [
       officialMinersCache.list,
       flopMeshCache.list,
-      customMinersCache.list,
-      remoteCustomMinersCache.list,
     ];
     for (const list of lists) {
       if (!Array.isArray(list)) continue;
@@ -1645,7 +1862,7 @@ async function runMaster() {
       if (!miner || miner.length <= 20 || !endpoint || !endpoint.startsWith("http") || !model || !Number.isFinite(minFlop) || minFlop <= 0) {
         continue;
       }
-      const maxConcurrency = Math.max(1, Math.min(5, Number(maxConcRaw) || 2));
+      const maxConcurrency = Math.max(1, Math.min(MAX_MINER_CONCURRENCY, Number(maxConcRaw) || 2));
       list.push({ miner, endpoint, model, minFlop, maxConcurrency });
     }
     return list;
@@ -1770,6 +1987,14 @@ async function runMaster() {
     return 5;
   }
 
+  function isMinerCongested(m) {
+    const active = Number(m?.activeSessions ?? m?.active_sessions ?? m?.occupancy ?? m?.in_progress ?? m?.inProgress ?? 0);
+    const cap = Number(m?.maxSessions ?? m?.max_sessions ?? m?.maxConcurrency ?? 0);
+    if (Number.isFinite(active) && active >= 12) return true;
+    if (Number.isFinite(cap) && cap > 0 && Number.isFinite(active) && active >= Math.max(1, cap - 1)) return true;
+    return false;
+  }
+
   async function pickFromOfficial(spendFlop) {
     const queryFlop = spendFlop < 3.5 ? Math.max(spendFlop, spendFlop >= 0.9 ? 0.9 : spendFlop) : spendFlop;
     const maxConc = spendFlop < 3.5 ? 2 : MAX_MINER_CONCURRENCY;
@@ -1789,6 +2014,7 @@ async function runMaster() {
           (spendFlop >= 3.5 || getModelParamScore(m.model) < 14) &&
           !isMinerBusy(m.miner) &&
           !isSelfOrPoolMiner(m.miner) &&
+          !isMinerCongested(m) &&
           (minerLocks.get(m.miner)?.size || 0) < maxConc
         );
       const bigPreferred = spendFlop >= 3.5
@@ -1868,7 +2094,7 @@ async function runMaster() {
 
   function pickFromCustomMiners(spendFlop) {
     const rawCustom = loadCustomMiners()
-      .filter((m) => m.minFlop <= spendFlop && (spendFlop >= 3.5 || getModelParamScore(m.model) < 14) && !isMinerBusy(m.miner) && !isSelfOrPoolMiner(m.miner) && (minerLocks.get(m.miner)?.size || 0) < m.maxConcurrency);
+      .filter((m) => m.minFlop <= spendFlop && (spendFlop >= 3.5 || getModelParamScore(m.model) < 14) && !isMinerBusy(m.miner) && !isSelfOrPoolMiner(m.miner) && !isMinerCongested(m) && (minerLocks.get(m.miner)?.size || 0) < Math.min(m.maxConcurrency, MAX_MINER_CONCURRENCY));
     const bigCustom = spendFlop >= 3.5
       ? rawCustom.filter((m) => getModelParamScore(m.model) > 4)
       : rawCustom;
@@ -1886,9 +2112,9 @@ async function runMaster() {
         endpoint: m.endpoint,
         model: m.model,
         rpc: TESTNET.rpc,
-        via: "auto",
+        via: "force",
         source: "自定义矿工",
-        maxConcurrency: m.maxConcurrency,
+        maxConcurrency: Math.min(m.maxConcurrency, MAX_MINER_CONCURRENCY),
       },
       model: m.model,
     };
@@ -1909,6 +2135,7 @@ async function runMaster() {
         (spendFlop >= 3.5 || getModelParamScore(m.model) < 14) &&
         !isMinerBusy(m.miner) &&
         !isSelfOrPoolMiner(m.miner) &&
+        !isMinerCongested(m) &&
         (minerLocks.get(m.miner)?.size || 0) < (m.offerOnly ? 1 : MAX_MINER_CONCURRENCY)
       );
     const bigMesh = spendFlop >= 3.5
@@ -1937,7 +2164,7 @@ async function runMaster() {
           model: m.model,
           rpc: TESTNET.rpc,
           indexerUrl: FLOPMESH_INDEXER_URL,
-          via: m.offerOnly ? "offer" : "auto",
+          via: m.offerOnly ? "offer" : "force",
           source: "FLOPMesh",
           maxConcurrency: m.offerOnly ? 1 : MAX_MINER_CONCURRENCY,
         },
@@ -1950,7 +2177,6 @@ async function runMaster() {
   async function pickMinerForSpend(spendFlop, allowOfficialStarter = true) {
     if (spendFlop >= 3.5) {
       return (await pickFromFlopMesh(spendFlop))
-        || pickFromCustomMiners(spendFlop)
         || (await pickFromOfficial(spendFlop));
     }
     if (allowOfficialStarter) {
@@ -1959,12 +2185,10 @@ async function runMaster() {
       if (official && Number(official.pick.in_progress || 0) <= 25) {
         return official;
       }
-      return pickFromCustomMiners(spendFlop)
-        || (await pickFromFlopMesh(spendFlop))
+      return (await pickFromFlopMesh(spendFlop))
         || official;
     }
-    return pickFromCustomMiners(spendFlop)
-      || (await pickFromFlopMesh(spendFlop))
+    return (await pickFromFlopMesh(spendFlop))
       || (spendFlop >= 0.8 ? await pickFromOfficial(spendFlop) : null);
   }
 
@@ -2036,7 +2260,7 @@ async function runMaster() {
         if (!picked) return { reason: "no_miner" };
         const { pick, model } = picked;
         if (pick.miner === w.address || isSelfOrPoolMiner(pick.miner)) return { reason: "no_miner" };
-        const maxConc = pick.maxConcurrency || MAX_MINER_CONCURRENCY;
+        const maxConc = Math.min(pick.maxConcurrency || MAX_MINER_CONCURRENCY, MAX_MINER_CONCURRENCY);
         const mSet = minerLocks.get(pick.miner) || new Set();
         if (mSet.size >= maxConc) return { reason: "miner_full", pick, maxConc };
         const proxyState = inferViaProxy ? pickProxyForInference(Math.max(0, Number(w.idx || 1) - 1)) : null;
@@ -2055,8 +2279,8 @@ async function runMaster() {
 
       if (alloc.reason === "no_miner") {
         w.status = "funded";
-        inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 2 * 60 * 1000 });
-        masterLog(`${tag} 暂无可用 ${baseSpendFlop} FLOP 矿工名额${!canHitOfficialStarter && status.free < 3.6 ? ` (当前Gas ${gasM.toFixed(1)}x，暂不强冲0.9官方单)` : ""}，2m 后复查`);
+        inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 30_000 });
+        masterLog(`${tag} 暂无可用 ${baseSpendFlop} FLOP 矿工名额${!canHitOfficialStarter && status.free < 3.6 ? ` (当前Gas ${gasM.toFixed(1)}x，暂不强冲0.9官方单)` : ""}，30s 后复查`);
         return;
       }
       if (alloc.reason === "no_proxy") {
