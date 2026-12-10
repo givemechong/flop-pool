@@ -1,10 +1,10 @@
 {
-  "version": "v4.14",
-  "changelog": "v4.6-v4.14合并更新：1)大单maxTokens降至384+动态Prompt瘦身至550-750词(避开60s强断)+32B优先排序；2)彻底修死大单并发<=10(调度入口+派单双锁)；3)推理阶段诊断日志+120s无响应快速失败；4)SDK升级0.17.0+异步领水+双向模型隔离+满载15m短封+settlement unknown复查+小单0.04预留/0.94直冲0.9",
+  "version": "v4.15",
+  "changelog": "v4.6-v4.15合并更新：1)单矿工并发统一压死为1+小单超时放宽至720s(大单900s)+领水pending上限放宽至320；2)大单并发硬上限<=10+maxTokens=384+动态Prompt(550-750词)+32B优先；3)推理阶段诊断+120s建连快速失败+SDK 0.17.0异步领水；4)双向模型隔离+满载15m短封+settlement unknown复查+小单0.04预留/0.94直冲0.9",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "e4f5e7dfcb64fcf97b690af617fe394a9ea90dab7ee1100eefaba24e6b6ac435",
-      "bytes": 135581
+      "sha256": "8fc355dc0f2b59eaa16c453328a322c58fea5bda4f23b1cda68fe6758b7ec0b3",
+      "bytes": 135544
     },
     "custom_miners.txt": {
       "sha256": "47f1c35eed1ac1f0b7f9e8486167dcac590e575d114c0e5019abbd144b5a9166",

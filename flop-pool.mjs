@@ -18,8 +18,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.14";
-const SCRIPT_CHANGELOG = "v4.6-v4.14合并更新：1)大单maxTokens降至384+动态Prompt瘦身至550-750词(避开60s强断)+32B优先排序；2)彻底修死大单并发<=10(调度入口+派单双锁)；3)推理阶段诊断日志+120s无响应快速失败；4)SDK升级0.17.0+异步领水+双向模型隔离+满载15m短封+settlement unknown复查+小单0.04预留/0.94直冲0.9";
+const SCRIPT_VERSION = "v4.15";
+const SCRIPT_CHANGELOG = "v4.6-v4.15合并更新：1)单矿工并发统一压死为1+小单超时放宽至720s(大单900s)+领水pending上限放宽至320；2)大单并发硬上限<=10+maxTokens=384+动态Prompt(550-750词)+32B优先；3)推理阶段诊断+120s建连快速失败+SDK 0.17.0异步领水；4)双向模型隔离+满载15m短封+settlement unknown复查+小单0.04预留/0.94直冲0.9";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -2019,7 +2019,7 @@ async function runMaster() {
     return 5;
   }
 
-  const getMinerConcurrencyCap = (modelName) => (getModelParamScore(modelName) >= 14 ? 2 : 3);
+  const getMinerConcurrencyCap = () => 1;
 
   function isMinerCongested(m) {
     const availCap = m?.availableCapacity ?? m?.available_capacity ?? m?.capacity_free_slots;
@@ -2364,7 +2364,7 @@ async function runMaster() {
       masterLog(`${tag}${proxyTag}${srcTag}${selectTag} 选中矿工 ${pick.miner} (${model}, ${spendFlop} FLOP, ${maxTokens}t)，发起推理并结算...`, true);
       let api = null;
       try {
-        const inferTimeoutMs = spendFlop >= 3.5 ? 900_000 : 600_000;
+        const inferTimeoutMs = spendFlop >= 3.5 ? 900_000 : 720_000;
         let res;
         if (proxyState) {
           res = await runProxiedInferenceInChild(proxyState.proxyUrl, {
@@ -2852,7 +2852,7 @@ async function runMaster() {
     scheduleRender();
 
     async function claimOnceForWallet(w, initNonce) {
-      const maxPending = 100;
+      const maxPending = 320;
       let consecutiveErrors = 0;
       let nonceRetries = 0;
       let nonce = initNonce;
