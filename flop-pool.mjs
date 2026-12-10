@@ -18,8 +18,8 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.15";
-const SCRIPT_CHANGELOG = "v4.6-v4.15合并更新：1)单矿工并发统一压死为1+小单超时放宽至720s(大单900s)+领水pending上限放宽至320；2)大单并发硬上限<=10+maxTokens=384+动态Prompt(550-750词)+32B优先；3)推理阶段诊断+120s建连快速失败+SDK 0.17.0异步领水；4)双向模型隔离+满载15m短封+settlement unknown复查+小单0.04预留/0.94直冲0.9";
+const SCRIPT_VERSION = "v4.17";
+const SCRIPT_CHANGELOG = "v4.6-v4.17合并更新：1)大单在途上限提至22+900s超时动态回退保护(18m内>=2次降15/>=4次降12)+单矿工并发保持1；2)小单128t/720s+大单384t/900s/550-750词+32B优先；3)SDK 0.17.0异步领水+pending上限320+推理阶段诊断/120s快速失败；4)双向模型隔离+满载15m短封+settlement unknown复查+小单0.04预留/0.94直冲0.9";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -43,7 +43,7 @@ const ONE_FLOP = 10n ** 18n;
 const AGENT_VOUCHER_ASSET_ID = "0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee";
 const BASE_CHANNEL_FEE_FLOP = 0.025;
 const MAX_MINER_CONCURRENCY = 3;
-const MAX_LARGE_IN_FLIGHT = 10;
+const MAX_LARGE_IN_FLIGHT = 22;
 const MAX_TOTAL_INFERENCES = 6;
 const MIN_INFER_FLOP = 0.60;
 
@@ -866,6 +866,14 @@ async function runMaster() {
   const minerLocks = new Map(); // miner -> Set<walletIdx>
   let activeInferCount = 0;
   let activeLargeInferCount = 0;
+  const largeTimeoutEvents = [];
+  const getEffectiveLargeCap = () => {
+    const cutoff = Date.now() - 18 * 60 * 1000;
+    while (largeTimeoutEvents.length > 0 && largeTimeoutEvents[0] < cutoff) largeTimeoutEvents.shift();
+    if (largeTimeoutEvents.length >= 4) return 12;
+    if (largeTimeoutEvents.length >= 2) return 15;
+    return MAX_LARGE_IN_FLIGHT;
+  };
   let voucherSyncRunning = false;
   let chainScanDone = false;
   let chainScanProgress = 0;
@@ -2298,7 +2306,7 @@ async function runMaster() {
       }
 
       const alloc = await minerPickGate(async () => {
-        if (baseSpendFlop >= 3.5 && !acquiredLargeSlot && activeLargeInferCount >= MAX_LARGE_IN_FLIGHT) {
+        if (baseSpendFlop >= 3.5 && !acquiredLargeSlot && activeLargeInferCount >= getEffectiveLargeCap()) {
           return { reason: "large_cap_full" };
         }
         const picked = await pickMinerForSpend(baseSpendFlop, canHitOfficialStarter);
@@ -2329,7 +2337,7 @@ async function runMaster() {
       if (alloc.reason === "large_cap_full") {
         w.status = "funded";
         inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 30_000 });
-        masterLog(`${tag} 在途大单已达硬上限(${activeLargeInferCount}/${MAX_LARGE_IN_FLIGHT})，错峰 30s 优先让路小单`);
+        masterLog(`${tag} 在途大单已达硬上限(${activeLargeInferCount}/${getEffectiveLargeCap()})，错峰 30s 优先让路小单`);
         return;
       }
       if (alloc.reason === "no_miner") {
@@ -2353,7 +2361,7 @@ async function runMaster() {
       const { pick, model, proxyState } = alloc;
       const spendFlop = pick.overrideSpendFlop || baseSpendFlop;
 
-      const maxTokens = spendFlop >= 3.5 ? 384 : 256;
+      const maxTokens = spendFlop >= 3.5 ? 384 : 128;
       const prompt = pickRandomPrompt(spendFlop >= 3.5);
 
       const srcTag = pick.source ? `[${pick.source}]` : "";
@@ -2429,6 +2437,9 @@ async function runMaster() {
         scheduleRender();
       } catch (err) {
         const errText = formatErr(err);
+        if (spendFlop >= 3.5 && /代理推理超时\(900s\)/.test(errText)) {
+          largeTimeoutEvents.push(Date.now());
+        }
         if (/cooperative settlement outcome unknown/i.test(errText)) {
           if (api) await api.disconnect().catch(() => {});
           masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 检测到 settlement outcome unknown，延迟 12s 自动复查链上状态...`, true);
@@ -2757,7 +2768,7 @@ async function runMaster() {
     let launched = 0;
     while (activeInferCount < effectiveCap && launched < 3 && inferenceQueue.length > 0) {
       let pickIdx = -1;
-      const largeSlotsFull = activeLargeInferCount >= MAX_LARGE_IN_FLIGHT;
+      const largeSlotsFull = activeLargeInferCount >= getEffectiveLargeCap();
       for (let i = 0; i < inferenceQueue.length; i++) {
         if (inferenceQueue[i].readyAt > nowTs) continue;
         const w = walletMap.get(inferenceQueue[i].walletIdx);
@@ -3190,7 +3201,7 @@ async function runInferWorker() {
       model: payload.model,
       prompt: payload.prompt || pickRandomPrompt(Number(payload.spendFlop) >= 3.5),
       maxFlop: parseFlopToRaw(payload.spendFlop),
-      maxTokens: Number(payload.maxTokens) || 256,
+      maxTokens: Number(payload.maxTokens) || 128,
       via: payload.via || "force",
       ...(payload.indexerUrl ? { indexerUrl: payload.indexerUrl } : {}),
       ...(payload.maxDurationSeconds ? { maxDurationSeconds: Number(payload.maxDurationSeconds) } : {}),
