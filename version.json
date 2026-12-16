@@ -1,14 +1,18 @@
 {
-  "version": "v4.19",
-  "changelog": "v4.6-v4.19合并更新：1)查余额与推理派单分片限流(并发<=12)+批次随机抖动错峰(500-2000ms)+RPC超时10-25s退避保护；2)硬件自适应初始并发(+键最高120)+单矿工1并发+矿工30s冷却；3)SDK四段计时(未过onVerified小180s/大240s快断,过onVerified小540s/大660s保护)；4)大单上限18(超时率>45%降8)+SDK 0.17.0异步领水/双向模型隔离/小单0.04预留0.94直冲0.9",
+  "version": "v4.27",
+  "changelog": "v4.6-v4.27合并更新：1)新增fee multiplier>=48x(SDK硬顶50x)全局熔断保护，超限自动暂停推理(领水不停)且命中FEE_MULTIPLIER_EXCEEDED严禁拉黑矿工，回落后自动恢复；2)新增outcome unknown/结算超时6分钟延迟只读对账窗口，准确回收延迟结算单；3)保留5台0.50f自定义offer节点+publicnode高速RPC+best块报价校验+双模式optimistic-open补丁+3m通道解救",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "7c277ee3cd3643739475743fce3a2bcf8b214390b9c3caba4dcd35c508109bda",
-      "bytes": 139493
+      "sha256": "29a42e8a35a80af0fce14d67b03310a1bf4c0e329ed5b7520883297d51993229",
+      "bytes": 167422
+    },
+    "patch-sdk.mjs": {
+      "sha256": "45e4431e127b963eaa83b338b36a18c4c2caf614d5f7f0edd43e6a53adec4125",
+      "bytes": 9935
     },
     "custom_miners.txt": {
-      "sha256": "47f1c35eed1ac1f0b7f9e8486167dcac590e575d114c0e5019abbd144b5a9166",
-      "bytes": 1162
+      "sha256": "532c854f2cfaf686af65dccf204f0a4eb0446ad1a7fcd8919d7cc1b7e3c893e9",
+      "bytes": 1330
     }
   }
 }

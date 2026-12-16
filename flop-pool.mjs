@@ -18,11 +18,14 @@ import {
 } from "@flop-labs/sdk";
 
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
-const SCRIPT_VERSION = "v4.19";
-const SCRIPT_CHANGELOG = "v4.6-v4.19合并更新：1)查余额与推理派单分片限流(并发<=12)+批次随机抖动错峰(500-2000ms)+RPC超时10-25s退避保护；2)硬件自适应初始并发(+键最高120)+单矿工1并发+矿工30s冷却；3)SDK四段计时(未过onVerified小180s/大240s快断,过onVerified小540s/大660s保护)；4)大单上限18(超时率>45%降8)+SDK 0.17.0异步领水/双向模型隔离/小单0.04预留0.94直冲0.9";
+const PRIMARY_PUBLIC_RPC = "wss://flop-testnet-rpc.publicnode.com";
+const PUBLIC_RPC_ENDPOINTS = [PRIMARY_PUBLIC_RPC, TESTNET.rpc];
+const SCRIPT_VERSION = "v4.27";
+const SCRIPT_CHANGELOG = "v4.6-v4.27合并更新：1)新增fee multiplier>=48x(SDK硬顶50x)全局熔断保护，超限自动暂停推理(领水不停)且命中FEE_MULTIPLIER_EXCEEDED严禁拉黑矿工，回落后自动恢复；2)新增outcome unknown/结算超时6分钟延迟只读对账窗口，准确回收延迟结算单；3)保留5台0.50f自定义offer节点+publicnode高速RPC+best块报价校验+双模式optimistic-open补丁+3m通道解救";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
+const MAILBOX_INDEXER_URL = "https://mailbox.testnet.flop.network";
 const PROXIES_FILE = path.resolve(process.cwd(), "proxies.txt");
 const WALLETS_FILE = path.resolve(process.cwd(), "wallets.txt");
 const CUSTOM_MINERS_FILE = path.resolve(process.cwd(), "custom_miners.txt");
@@ -41,11 +44,12 @@ const INFERENCE_LOG_FILE = path.resolve(process.cwd(), "inference.log");
 const REFUND_LOG_FILE = path.resolve(process.cwd(), "refund.log");
 const ONE_FLOP = 10n ** 18n;
 const AGENT_VOUCHER_ASSET_ID = "0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee";
-const BASE_CHANNEL_FEE_FLOP = 0.025;
+const BASE_CHANNEL_FEE_FLOP = 0.0115;
 const MAX_MINER_CONCURRENCY = 3;
 const MAX_LARGE_IN_FLIGHT = 18;
 const MAX_TOTAL_INFERENCES = 6;
 const MIN_INFER_FLOP = 0.60;
+const MAX_SAFE_FEE_MULTIPLIER = Number(process.env.MAX_FEE_MULTIPLIER) > 0 ? Number(process.env.MAX_FEE_MULTIPLIER) : 48;
 
 const pick = (arr) => arr[randomInt(0, arr.length)];
 const sampleN = (arr, n) => {
@@ -604,36 +608,75 @@ async function lookupAccount(address) {
   return (await lookupAccountWithStatus(address)).data;
 }
 
-async function connectRpcWithTimeout(connectTimeoutMs = 25_000, rpcUrl = TESTNET.rpc, rpcCallTimeoutMs = 120_000) {
-  const provider = new WsProvider(rpcUrl, false, {}, rpcCallTimeoutMs);
-  try { provider.on("error", () => {}); } catch {}
-  let timer;
+async function connectRpcWithTimeout(connectTimeoutMs = 25_000, rpcUrl = PRIMARY_PUBLIC_RPC, rpcCallTimeoutMs = 120_000) {
+  const isPublicTarget = !rpcUrl || PUBLIC_RPC_ENDPOINTS.includes(rpcUrl);
+  const candidates = isPublicTarget ? PUBLIC_RPC_ENDPOINTS : [rpcUrl];
+  const perAttemptMs = candidates.length > 1 ? Math.max(12_000, Math.floor(connectTimeoutMs * 0.65)) : connectTimeoutMs;
+  let lastErr = null;
+  for (const url of candidates) {
+    const provider = new WsProvider(url, 2_500, {}, rpcCallTimeoutMs);
+    try { provider.on("error", () => {}); } catch {}
+    let timer;
+    let api = null;
+    try {
+      const connectPromise = (async () => {
+        const created = await ApiPromise.create({ provider, noInitWarn: true });
+        api = created;
+        if (TESTNET.expectedGenesisHash && created.genesisHash.toHex().toLowerCase() !== TESTNET.expectedGenesisHash.toLowerCase()) {
+          throw new Error(`创世哈希不匹配(${url})`);
+        }
+        const [fHash, bestHdr] = await Promise.all([
+          created.rpc.chain.getFinalizedHead(),
+          created.rpc.chain.getHeader(),
+        ]);
+        const finHdr = await created.rpc.chain.getHeader(fHash);
+        const lag = Number(bestHdr.number.toString()) - Number(finHdr.number.toString());
+        if (lag > 80) {
+          throw new Error(`RPC节点确认块滞后(lag=${lag})`);
+        }
+        return created;
+      })();
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`RPC连接超时(${Math.round(perAttemptMs / 1000)}s)`)), perAttemptMs);
+      });
+      return await Promise.race([connectPromise, timeoutPromise]);
+    } catch (err) {
+      lastErr = err;
+      try {
+        if (api) await api.disconnect();
+        else await provider.disconnect();
+      } catch {}
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr || new Error("RPC连接失败");
+}
+
+async function preflightMinerEndpoint(endpoint, timeoutMs = 4_000) {
+  const base = String(endpoint || "").replace(/\/+$/, "");
+  if (!base.startsWith("http")) return { ok: false, reason: "invalid_endpoint" };
   try {
-    const connectPromise = (async () => {
-      await provider.connect();
-      return await ApiPromise.create({ provider, noInitWarn: true });
-    })();
-    const timeoutPromise = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`RPC连接超时(${Math.round(connectTimeoutMs / 1000)}s)`)), connectTimeoutMs);
+    const resp = await fetch(`${base}/session/info`, {
+      method: "GET",
+      signal: AbortSignal.timeout(timeoutMs),
     });
-    return await Promise.race([connectPromise, timeoutPromise]);
-  } catch (err) {
-    try { await provider.disconnect(); } catch {}
-    throw err;
-  } finally {
-    clearTimeout(timer);
+    if (resp.status === 401 || (resp.status >= 200 && resp.status < 300)) {
+      return { ok: true, status: resp.status };
+    }
+    return { ok: false, status: resp.status, reason: `HTTP_${resp.status}` };
+  } catch (e) {
+    return { ok: false, reason: e?.name === "TimeoutError" ? "timeout" : (e?.message || "unreachable") };
   }
 }
 
-async function connectInferRpc(preferredRpc, connectTimeoutMs = 45_000) {
-  try {
-    return await connectRpcWithTimeout(connectTimeoutMs, TESTNET.rpc, 120_000);
-  } catch (e) {
-    if (preferredRpc && preferredRpc !== TESTNET.rpc) {
-      return await connectRpcWithTimeout(connectTimeoutMs, preferredRpc, 120_000);
-    }
-    throw e;
+async function connectInferRpc(preferredRpc, connectTimeoutMs = 25_000) {
+  if (preferredRpc && !PUBLIC_RPC_ENDPOINTS.includes(preferredRpc)) {
+    try {
+      return await connectRpcWithTimeout(Math.min(18_000, connectTimeoutMs), preferredRpc, 120_000);
+    } catch {}
   }
+  return await connectRpcWithTimeout(connectTimeoutMs, PRIMARY_PUBLIC_RPC, 120_000);
 }
 
 const IS_MASTER_PROCESS = process.env.FLOP_POOL_WORKER !== "1" && process.env.FLOP_POOL_INFER !== "1";
@@ -651,7 +694,7 @@ async function getSharedReadApi(connectTimeoutMs = 45_000) {
   if (sharedReadApi && sharedReadApi.isConnected) return sharedReadApi;
   if (sharedReadApiConnecting) return await sharedReadApiConnecting;
   sharedReadApiConnecting = (async () => {
-    const api = await connectRpcWithTimeout(connectTimeoutMs, TESTNET.rpc, 120_000);
+    const api = await connectRpcWithTimeout(connectTimeoutMs, PRIMARY_PUBLIC_RPC, 120_000);
     try {
       api.on("disconnected", () => {
         if (sharedReadApi === api) sharedReadApi = null;
@@ -712,8 +755,69 @@ async function getOnChainFreeFlop(address) {
   }
 }
 
+function ensureSdkPatched() {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const sdkDir = [
+      path.join(here, "node_modules", "@flop-labs", "sdk", "dist", "compute-channel"),
+      path.join(here, "..", "node_modules", "@flop-labs", "sdk", "dist", "compute-channel"),
+    ].find((p) => fs.existsSync(path.join(p, "direct-session.js")));
+    if (!sdkDir) return;
+    const applyOne = (filePath, marker, replacements) => {
+      if (!fs.existsSync(filePath)) return;
+      const bakPath = `${filePath}.bak`;
+      let raw = fs.readFileSync(filePath, "utf8");
+      if (raw.includes(marker)) return;
+      if (fs.existsSync(bakPath)) raw = fs.readFileSync(bakPath, "utf8");
+      else fs.writeFileSync(bakPath, raw, "utf8");
+      const content = raw.replace(/\r\n/g, "\n");
+      if (replacements.some((r) => !content.includes(r.target))) return;
+      let updated = content;
+      for (const r of replacements) updated = updated.replace(r.target, () => r.replace);
+      fs.writeFileSync(filePath, updated, "utf8");
+    };
+    applyOne(path.join(sdkDir, "direct-offers.js"), "flopPoolPatchV2", [
+      {
+        target: `    const [at, header] = await Promise.all([api.at(head), api.rpc.chain.getHeader(head)]);\n    const block = BigInt(header.number.toString());`,
+        replace: `    /* flopPoolPatchV2 */\n    const [at, header, bestHeader] = await Promise.all([api.at(head), api.rpc.chain.getHeader(head), api.rpc.chain.getHeader()]);\n    const block = BigInt(header.number.toString());\n    const bestBlock = BigInt(bestHeader.number.toString());`,
+      },
+      {
+        target: `        // A failed chain read cannot establish an unused nonce.\n        const used = await at.query.computeChannel.usedOfferNonces(miner, signed.offer.nonce);\n        if (used.isSome === false)\n            offers.push(signed);`,
+        replace: `        if (signed.offer.expiry <= bestBlock + 2n)\n            continue;\n        // A failed chain read cannot establish an unused nonce.\n        const [used, usedBest] = await Promise.all([\n            at.query.computeChannel.usedOfferNonces(miner, signed.offer.nonce),\n            api.query.computeChannel.usedOfferNonces(miner, signed.offer.nonce),\n        ]);\n        if (used.isSome === false && usedBest.isSome === false)\n            offers.push(signed);`,
+      },
+    ]);
+    applyOne(path.join(sdkDir, "direct-session.js"), "optimisticOpenV2", [
+      {
+        target: `    let channelId;\n    let expectedEnclave;\n    let ackDeadline;`,
+        replace: `    let channelId;\n    let expectedEnclave;\n    let ackDeadline;\n    let optimisticOpen = false;\n    let optimisticOpenCause;\n    let optimisticOpenNeverAppeared = false;\n    const optimisticOpenV2 = true;`,
+      },
+      {
+        target: `        let opened;\n        try {\n            opened = await rt.chain.openChannelWithOffer(open);\n        }\n        catch (cause) {\n            if (cause instanceof FinalizedTransactionError)\n                throw cause;\n            throw new DirectSessionError("offer open outcome unknown; reconcile this channel at finality before retrying", expectedId, { cause });\n        }\n        channelId = opened.channelId;\n        expectedEnclave = signed.offer.enclaveKey;`,
+        replace: `        let opened;\n        try {\n            opened = await rt.chain.openChannelWithOffer(open);\n        }\n        catch (cause) {\n            if (cause instanceof FinalizedTransactionError)\n                throw cause;\n            const rawMsg = \`\${cause instanceof Error ? cause.message : String(cause)} \${cause?.cause instanceof Error ? cause.cause.message : String(cause?.cause || "")}\`;\n            const definiteRejection = cause?.status === "Invalid"\n                || /Tx failed:|1010:|Invalid Transaction|FundsUnavailable|Inability to pay|OfferNonceUsed|MinerCapacityFullyReserved|OfferExpired|OfferOpenFailed|BadProof|AncientBirthBlock|finalized_failed|Rejected/i.test(rawMsg);\n            if (definiteRejection) {\n                throw new DirectSessionError(\`offer open rejected before lock: \${rawMsg.trim()}\`, expectedId, { cause });\n            }\n            optimisticOpen = true;\n            optimisticOpenCause = cause;\n            channelId = expectedId;\n            expectedEnclave = signed.offer.enclaveKey;\n        }\n        if (!optimisticOpen) {\n            channelId = opened.channelId;\n            expectedEnclave = signed.offer.enclaveKey;\n        }`,
+      },
+      {
+        target: `        let opened;\n        try {\n            opened = await rt.chain.forceOpen(open);\n        }\n        catch (cause) {\n            throw new DirectSessionError("open submission outcome unknown; retain the original intent and reconcile before retrying", preparedId, { cause });\n        }\n        if (options.onPrepared && !u8aEq(opened.channelId, preparedId)) {\n            throw new DirectSessionError("opened channel differs from the persisted intent", preparedId);\n        }\n        channelId = opened.channelId;\n        ackDeadline = opened.ackDeadline;`,
+        replace: `        let opened;\n        try {\n            opened = await rt.chain.forceOpen(open);\n        }\n        catch (cause) {\n            const msg = cause instanceof Error ? cause.message : String(cause);\n            const definiteRejection = cause instanceof FinalizedTransactionError\n                || /Tx failed:|Invalid Transaction|FundsUnavailable|finalized_failed|Rejected/i.test(msg);\n            if (definiteRejection) {\n                throw new DirectSessionError("open submission rejected on chain", preparedId, { cause });\n            }\n            optimisticOpen = true;\n            optimisticOpenCause = cause;\n            channelId = preparedId;\n            ackDeadline = undefined;\n        }\n        if (!optimisticOpen) {\n            if (options.onPrepared && !u8aEq(opened.channelId, preparedId)) {\n                throw new DirectSessionError("opened channel differs from the persisted intent", preparedId);\n            }\n            channelId = opened.channelId;\n            ackDeadline = opened.ackDeadline;\n        }`,
+      },
+      {
+        target: `            if (channel.state === "PendingAck" && ackDeadline !== undefined && block > ackDeadline) {\n                await recover("expire_force_open", "FORCE_OPEN_EXPIRED", () => rt.chain.expireForceOpen(channelId));\n                return;\n            }`,
+        replace: `            if (channel.state === "PendingAck" && ackDeadline !== undefined && block > ackDeadline) {\n                await recover("expire_force_open", "FORCE_OPEN_EXPIRED", () => rt.chain.expireForceOpen(channelId));\n                return;\n            }\n            if (channel.state === "PendingAck" && ackDeadline === undefined) {\n                if (block > channel.openedAt + 20n) {\n                    await recover("expire_force_open", "FORCE_OPEN_EXPIRED", () => rt.chain.expireForceOpen(channelId));\n                    return;\n                }\n            }`,
+      },
+      {
+        target: `        let opened;\n        for (;;) {\n            const { block, channel } = await rt.snapshot(channelId);\n            if (!channel)\n                throw new Error("opened channel missing from finalized state");\n            if (channel.state === "Open") {\n                opened = channel;\n                break;\n            }\n            if (channel.state !== "PendingAck")\n                throw new Error(\`unexpected channel state \${channel.state}\`);\n            if (ackDeadline !== undefined && block > ackDeadline) {\n                ackTimedOut = true;\n                throw new Error("miner acknowledgement timed out");\n            }\n            await rt.pause();\n        }`,
+        replace: `        let opened;\n        let missingPolls = 0;\n        let pendingAckPolls = 0;\n        for (;;) {\n            const { block, channel } = await rt.snapshot(channelId);\n            if (!channel) {\n                if (optimisticOpen && missingPolls < 45) {\n                    missingPolls += 1;\n                    await rt.pause();\n                    continue;\n                }\n                if (optimisticOpen) {\n                    optimisticOpenNeverAppeared = true;\n                }\n                throw new Error("opened channel missing from finalized state");\n            }\n            if (channel.state === "Open") {\n                opened = channel;\n                break;\n            }\n            if (channel.state !== "PendingAck")\n                throw new Error(\`unexpected channel state \${channel.state}\`);\n            if (ackDeadline !== undefined && block > ackDeadline) {\n                ackTimedOut = true;\n                throw new Error("miner acknowledgement timed out");\n            }\n            if (ackDeadline === undefined) {\n                pendingAckPolls += 1;\n                if (pendingAckPolls >= 90) {\n                    ackTimedOut = true;\n                    throw new Error("miner acknowledgement timed out");\n                }\n            }\n            await rt.pause();\n        }`,
+      },
+      {
+        target: `        try {\n            if (session && session.turnsVerified() > 0) {`,
+        replace: `        if (optimisticOpenNeverAppeared) {\n            throw failed("open submission outcome unknown; channel did not appear on finalized chain", optimisticOpenCause);\n        }\n        try {\n            if (session && session.turnsVerified() > 0) {`,
+      },
+    ]);
+  } catch {}
+}
+
 // ==================== 主控模式：单进程异步代理池 + 统一推理 ====================
 async function runMaster() {
+  ensureSdkPatched();
   installProxyRouter();
 
   for (const fn of ["log", "warn", "error"]) {
@@ -1010,6 +1114,11 @@ async function runMaster() {
   };
 
   let networkGasMultiplier = null; // number | null
+  let highFeeCircuitUntil = 0;
+  let highFeePausedLogged = false;
+  let lastHighFeeLogAt = 0;
+  const isHighFeePaused = (nowTs = Date.now()) =>
+    (networkGasMultiplier !== null && networkGasMultiplier >= MAX_SAFE_FEE_MULTIPLIER) || highFeeCircuitUntil > nowTs;
   let gasRefreshing = false;
   let remoteLatestVersion = "";
   let remoteLatestNotes = "";
@@ -1441,22 +1550,36 @@ async function runMaster() {
     if (!renderTimer) renderTimer = setTimeout(renderScreen, 250);
   };
 
+  const onGasMultiplierUpdated = (fm) => {
+    networkGasMultiplier = fm;
+    const nowTs = Date.now();
+    if (fm >= MAX_SAFE_FEE_MULTIPLIER) {
+      if (!highFeePausedLogged || nowTs - lastHighFeeLogAt >= 60_000) {
+        highFeePausedLogged = true;
+        lastHighFeeLogAt = nowTs;
+        pushLog(`${C.red}[${now()}] [高费率熔断] 链上费率乘数 ${fm.toFixed(2)}x 超过 ${MAX_SAFE_FEE_MULTIPLIER}x 安全上限(SDK硬顶50x)，暂停推理派单等待回落（异步领水继续）${C.reset}`, "高费率熔断");
+      }
+    } else if (highFeePausedLogged) {
+      highFeeCircuitUntil = 0;
+      highFeePausedLogged = false;
+      lastHighFeeLogAt = 0;
+      pushLog(`${C.green}[${now()}] [高费率恢复] 链上费率乘数已回落至 ${fm.toFixed(2)}x (<${MAX_SAFE_FEE_MULTIPLIER}x)，自动恢复推理派单！${C.reset}`, "高费率恢复");
+      scheduleDispatchWithJitter();
+    }
+    scheduleRender();
+  };
+
   async function refreshNetworkGas() {
     if (gasRefreshing) return;
     gasRefreshing = true;
     try {
       try {
-        const resp = await fetch("https://scfxnodes.com/api/session-offers?limit=1", {
-          signal: AbortSignal.timeout(8_000),
-        });
-        if (resp.ok) {
-          const json = await resp.json();
-          const fm = Number(json?.feeMultiplier);
-          if (Number.isFinite(fm) && fm > 0) {
-            networkGasMultiplier = fm;
-            scheduleRender();
-            return;
-          }
+        const sharedApi = await getSharedReadApi(20_000);
+        const raw = await sharedApi.query.transactionPayment.nextFeeMultiplier();
+        const fm = Number(raw.toString()) / 1e18;
+        if (Number.isFinite(fm) && fm > 0) {
+          onGasMultiplierUpdated(fm);
+          return;
         }
       } catch {}
       let api = null;
@@ -1465,8 +1588,7 @@ async function runMaster() {
         const raw = await api.query.transactionPayment.nextFeeMultiplier();
         const fm = Number(raw.toString()) / 1e18;
         if (Number.isFinite(fm) && fm > 0) {
-          networkGasMultiplier = fm;
-          scheduleRender();
+          onGasMultiplierUpdated(fm);
         }
       } catch {} finally {
         if (api) await api.disconnect().catch(() => {});
@@ -1732,6 +1854,7 @@ async function runMaster() {
       const startedAt = Date.now();
       let verified = false;
       let verifiedAt = 0;
+      let inferAnchorAt = 0;
       let currentStage = "启动";
       let stageStartedAt = startedAt;
       const stageDurations = {};
@@ -1765,21 +1888,23 @@ async function runMaster() {
         if (settled) return;
         const nowTs = Date.now();
         if (!verified) {
-          if ((currentStage === "启动" || currentStage === "建连RPC") && nowTs - stageStartedAt >= 120_000) {
-            settled = true;
-            clearTimeout(timer);
-            clearInterval(idleCheckTimer);
-            try { child.kill(); } catch {}
-            reject(new Error(`建连/RPC超时(120s) ${stageSummary()}`));
-            return;
-          }
-          const preVerifyLimit = isLarge ? 240_000 : 180_000;
-          if (nowTs - startedAt >= preVerifyLimit) {
-            settled = true;
-            clearTimeout(timer);
-            clearInterval(idleCheckTimer);
-            try { child.kill(); } catch {}
-            reject(new Error(`推理未过onVerified超时(${Math.round(preVerifyLimit / 1000)}s) ${stageSummary()}`));
+          if (currentStage === "启动" || currentStage === "预检矿工" || currentStage === "建连RPC" || currentStage === "准备会话") {
+            if (nowTs - startedAt >= 120_000) {
+              settled = true;
+              clearTimeout(timer);
+              clearInterval(idleCheckTimer);
+              try { child.kill(); } catch {}
+              reject(new Error(`建连/RPC超时(120s) ${stageSummary()}`));
+            }
+          } else if (inferAnchorAt > 0) {
+            const preVerifyLimit = isLarge ? 240_000 : 180_000;
+            if (nowTs - inferAnchorAt >= preVerifyLimit) {
+              settled = true;
+              clearTimeout(timer);
+              clearInterval(idleCheckTimer);
+              try { child.kill(); } catch {}
+              reject(new Error(`推理未过onVerified超时(${Math.round(preVerifyLimit / 1000)}s) ${stageSummary()}`));
+            }
           }
         } else {
           const postVerifyLimit = isLarge ? 660_000 : 540_000;
@@ -1808,6 +1933,8 @@ async function runMaster() {
           if (msg.verified && !verified) {
             verified = true;
             verifiedAt = nowTs;
+          } else if ((currentStage === "开通道" || currentStage === "开通道/推理" || currentStage === "推理") && !inferAnchorAt) {
+            inferAnchorAt = nowTs;
           }
         } else if (msg.type === "infer_ok") {
           settled = true;
@@ -1906,23 +2033,25 @@ async function runMaster() {
     const lists = [
       officialMinersCache.list,
       flopMeshCache.list,
+      loadCustomMiners(),
     ];
     for (const list of lists) {
       if (!Array.isArray(list)) continue;
       for (const m of list) {
-        if (!m?.miner || byMiner.has(m.miner)) continue;
-        const minFlop = Number(m.minFlop ?? m.min_flop ?? m.price ?? 0);
-        byMiner.set(m.miner, Number.isFinite(minFlop) ? minFlop : 0);
+        if (!m?.miner || m.ready === false || m.gasPaused === true || byMiner.has(m.miner)) continue;
+        const minFlop = Number(m.minEscrowFlop ?? m.minFlop ?? m.min_flop ?? m.price ?? 0);
+        const paramScore = getModelParamScore(m.model);
+        byMiner.set(m.miner, { minFlop: Number.isFinite(minFlop) ? minFlop : 0, paramScore });
       }
     }
     let smallAvail = 0, smallBlack = 0, largeAvail = 0, largeBlack = 0;
-    for (const [miner, minFlop] of byMiner.entries()) {
+    for (const [miner, info] of byMiner.entries()) {
       const isBlack = (minerBusyUntil.get(miner) || 0) > nowTs;
-      if (minFlop <= 0.95) {
+      if (info.paramScore < 14 && info.minFlop <= 0.99) {
         if (isBlack) smallBlack++;
         else smallAvail++;
       }
-      if (minFlop <= 10) {
+      if (info.paramScore >= 14 && info.minFlop <= 10) {
         if (isBlack) largeBlack++;
         else largeAvail++;
       }
@@ -1936,13 +2065,18 @@ async function runMaster() {
       const line = raw.trim();
       if (!line || line.startsWith("#")) continue;
       const parts = line.split(",").map((s) => s.trim());
-      const [miner, endpoint, model, minFlopRaw, maxConcRaw] = parts;
+      const [miner, endpoint, model, minFlopRaw, maxConcRaw, viaRaw, indexerRaw] = parts;
       const minFlop = Number(minFlopRaw);
       if (!miner || miner.length <= 20 || !endpoint || !endpoint.startsWith("http") || !model || !Number.isFinite(minFlop) || minFlop <= 0) {
         continue;
       }
       const maxConcurrency = Math.max(1, Math.min(MAX_MINER_CONCURRENCY, Number(maxConcRaw) || 2));
-      list.push({ miner, endpoint, model, minFlop, maxConcurrency });
+      const isMailboxOfferNode = /35-210-128-109\.sslip\.io/i.test(endpoint);
+      const via = (viaRaw === "offer" || viaRaw === "force") ? viaRaw : (isMailboxOfferNode ? "offer" : "force");
+      const indexerUrl = (indexerRaw && /^https?:\/\//i.test(indexerRaw))
+        ? indexerRaw
+        : (via === "offer" ? MAILBOX_INDEXER_URL : "");
+      list.push({ miner, endpoint, model, minFlop, maxConcurrency, via, indexerUrl });
     }
     return list;
   }
@@ -1988,6 +2122,7 @@ async function runMaster() {
     const seen = new Set();
     for (const item of [...customMinersCache.list, ...remoteCustomMinersCache.list]) {
       if (seen.has(item.miner)) continue;
+      if (/legendbtc\.trade|pikachumania\.site|pawtraito\.online/i.test(item.endpoint)) continue;
       seen.add(item.miner);
       merged.push(item);
     }
@@ -2010,30 +2145,53 @@ async function runMaster() {
   }
 
   const offerAvailabilityCache = new Map(); // miner -> { at, minEscrows }
+  let cachedBestBlock = { at: 0, block: 0 };
 
-  async function hasLiveFlopMeshOffer(miner, spendFlop) {
+  async function hasLiveFlopMeshOffer(miner, spendFlop, indexerUrl = FLOPMESH_INDEXER_URL) {
     const t = Date.now();
-    const cached = offerAvailabilityCache.get(miner);
-    if (cached && t - cached.at < 15_000) {
+    const cacheKey = `${indexerUrl}|${miner}`;
+    const cached = offerAvailabilityCache.get(cacheKey);
+    if (cached && t - cached.at < 5_000) {
       return cached.minEscrows.some((v) => v <= spendFlop);
     }
     const minEscrows = [];
     try {
       const resp = await fetch(
-        `${FLOPMESH_INDEXER_URL}/api/session-offers?miner=${encodeURIComponent(miner)}&limit=5`,
+        `${indexerUrl.replace(/\/+$/, "")}/api/session-offers?miner=${encodeURIComponent(miner)}&limit=8`,
         { signal: AbortSignal.timeout(8_000) }
       );
       if (resp.ok) {
         const json = await resp.json();
+        const rawOffers = [];
         for (const row of json?.data || []) {
           const o = row?.offer;
           if (!o || o.forward) continue;
           const esc = Number(o.minEscrow) / 1e18;
-          if (Number.isFinite(esc) && esc > 0) minEscrows.push(esc);
+          if (Number.isFinite(esc) && esc > 0) {
+            rawOffers.push({ nonce: o.nonce, expiry: Number(o.expiry || 0), esc });
+          }
+        }
+        if (rawOffers.length > 0) {
+          let filtered = rawOffers;
+          try {
+            const sharedApi = await getSharedReadApi(10_000);
+            let bestBlock = cachedBestBlock.block;
+            if (Date.now() - cachedBestBlock.at >= 4_000) {
+              const hdr = await sharedApi.rpc.chain.getHeader();
+              bestBlock = Number(hdr.number.toString());
+              cachedBestBlock = { at: Date.now(), block: bestBlock };
+            }
+            const candidates = rawOffers.filter((x) => !bestBlock || x.expiry > bestBlock + 4);
+            const checks = await Promise.all(
+              candidates.map((x) => sharedApi.query.computeChannel.usedOfferNonces(miner, x.nonce).catch(() => null))
+            );
+            filtered = candidates.filter((_, idx) => checks[idx] === null || checks[idx].isSome === false);
+          } catch {}
+          for (const x of filtered) minEscrows.push(x.esc);
         }
       }
     } catch {}
-    offerAvailabilityCache.set(miner, { at: t, minEscrows });
+    offerAvailabilityCache.set(cacheKey, { at: t, minEscrows });
     return minEscrows.some((v) => v <= spendFlop);
   }
 
@@ -2075,16 +2233,18 @@ async function runMaster() {
     const reserved = Number(m?.reserved ?? 0);
     const maxCap = Number(m?.maxCapacity ?? m?.max_capacity ?? 0);
     if (Number.isFinite(maxCap) && maxCap > 0 && Number.isFinite(reserved) && reserved >= maxCap) return true;
+    const waiting = Number(m?.waiting ?? 0);
+    if (Number.isFinite(waiting) && waiting >= 3) return true;
     const active = Number(m?.activeSessions ?? m?.active_sessions ?? m?.occupancy ?? m?.in_progress ?? m?.inProgress ?? 0);
     const cap = Number(m?.maxSessions ?? m?.max_sessions ?? m?.maxConcurrency ?? 0);
-    if (Number.isFinite(active) && active >= 12) return true;
-    if (Number.isFinite(cap) && cap > 0 && Number.isFinite(active) && active >= Math.max(1, cap - 1)) return true;
+    if (Number.isFinite(cap) && cap > 0 && Number.isFinite(active) && active >= cap) return true;
+    if ((!Number.isFinite(cap) || cap <= 0) && Number.isFinite(active) && active >= 85) return true;
     return false;
   }
 
   async function pickFromOfficial(spendFlop) {
     const queryFlop = spendFlop < 3.5 ? Math.max(spendFlop, spendFlop >= 0.9 ? 0.9 : spendFlop) : spendFlop;
-    const maxConc = spendFlop < 3.5 ? 2 : MAX_MINER_CONCURRENCY;
+    const maxConc = getMinerConcurrencyCap();
 
     // 优先使用 /api/miners 全量在线矿工列表（14+ 台官方小单矿工），均匀分散负载
     const listCache = await fetchOfficialMinersList();
@@ -2097,7 +2257,7 @@ async function runMaster() {
           m?.model &&
           Number(m.minEscrowFlop) > 0 &&
           Number(m.minEscrowFlop) <= queryFlop &&
-          (spendFlop >= 3.5 || Number(m.minEscrowFlop) <= 0.95) &&
+          (spendFlop >= 3.5 || Number(m.minEscrowFlop) <= 0.99) &&
           (spendFlop >= 3.5 ? getModelParamScore(m.model) >= 14 : getModelParamScore(m.model) < 14) &&
           !isMinerBusy(m.miner) &&
           !isSelfOrPoolMiner(m.miner) &&
@@ -2125,16 +2285,17 @@ async function runMaster() {
             via: "force",
             source: "",
             maxConcurrency: getMinerConcurrencyCap(best.model),
-            maxDurationSeconds: 1800,
+            maxDurationSeconds: Number(best.maxDurationSeconds) || 1200,
           },
           model: best.model,
         };
       }
+      return null;
     }
 
     // 兜底：若 /api/miners 暂不可用，回退到 4 模型 /pick 接口
     const models = spendFlop >= 3.5
-      ? ["qwen/qwen3-32b", "qwen/qwen3-14b"]
+      ? ["qwen/qwen3-32b-fp8", "qwen/qwen3-32b", "qwen/qwen3-14b"]
       : ["qwen/qwen3-4b", "qwen/qwen3-8b", "qwen/qwen3-1.7b"];
     const results = await Promise.allSettled(
       models.map(async (m) => {
@@ -2150,7 +2311,7 @@ async function runMaster() {
       if (r.status !== "fulfilled") continue;
       const { pick, model } = r.value || {};
       if (!pick?.miner || !pick?.endpoint || !pick?.command) continue;
-      if (spendFlop < 3.5 && Number(pick.max_flop) > 0.95) continue;
+      if (Number(pick.min_escrow_flop || 0) > queryFlop) continue;
       if (spendFlop < 3.5 && getModelParamScore(model) >= 14) continue;
       if (spendFlop >= 3.5 && getModelParamScore(model) < 14) continue;
       if (isMinerBusy(pick.miner)) continue;
@@ -2169,37 +2330,53 @@ async function runMaster() {
     );
     const best = pickPool[0];
     return {
-      pick: { ...best.pick, via: "force", source: "", maxConcurrency: getMinerConcurrencyCap(best.model), maxDurationSeconds: 1800 },
+      pick: { ...best.pick, via: "force", source: "", maxConcurrency: getMinerConcurrencyCap(best.model), maxDurationSeconds: Number(best.pick.maxDurationSeconds) || 1200 },
       model: best.model,
     };
   }
 
-  function pickFromCustomMiners(spendFlop) {
-    const rawCustom = loadCustomMiners()
-      .filter((m) => m.minFlop <= spendFlop && (spendFlop >= 3.5 || getModelParamScore(m.model) < 14) && !isMinerBusy(m.miner) && !isSelfOrPoolMiner(m.miner) && !isMinerCongested(m) && (minerLocks.get(m.miner)?.size || 0) < Math.min(m.maxConcurrency, MAX_MINER_CONCURRENCY));
-    const bigCustom = spendFlop >= 3.5
-      ? rawCustom.filter((m) => getModelParamScore(m.model) > 4)
-      : rawCustom;
-    const customCandidates = (bigCustom.length > 0 ? bigCustom : rawCustom)
+  async function pickFromCustomMiners(spendFlop) {
+    const customCandidates = loadCustomMiners()
+      .filter((m) =>
+        m.minFlop <= spendFlop &&
+        (spendFlop >= 3.5 ? getModelParamScore(m.model) >= 14 : getModelParamScore(m.model) < 14) &&
+        !isMinerBusy(m.miner) &&
+        !isSelfOrPoolMiner(m.miner) &&
+        !isMinerCongested(m) &&
+        (minerLocks.get(m.miner)?.size || 0) < getMinerConcurrencyCap(m.model)
+      )
       .sort((a, b) =>
+        ((a.via === "offer" ? 0 : 1) - (b.via === "offer" ? 0 : 1)) ||
         (spendFlop >= 3.5 ? getModelParamScore(b.model) - getModelParamScore(a.model) : 0) ||
         (getMinerPenaltyScore(a.miner) - getMinerPenaltyScore(b.miner)) ||
         ((minerLocks.get(a.miner)?.size || 0) - (minerLocks.get(b.miner)?.size || 0))
       );
-    if (customCandidates.length === 0) return null;
-    const m = customCandidates[0];
-    return {
-      pick: {
-        miner: m.miner,
-        endpoint: m.endpoint,
+    for (const m of customCandidates) {
+      const via = m.via || "force";
+      const indexerUrl = m.indexerUrl || (via === "offer" ? MAILBOX_INDEXER_URL : "");
+      if (via === "offer") {
+        const hasOffer = await hasLiveFlopMeshOffer(m.miner, spendFlop, indexerUrl);
+        if (!hasOffer) {
+          minerBusyUntil.set(m.miner, Date.now() + 60 * 1000);
+          continue;
+        }
+        offerAvailabilityCache.delete(`${indexerUrl}|${m.miner}`);
+      }
+      return {
+        pick: {
+          miner: m.miner,
+          endpoint: m.endpoint,
+          model: m.model,
+          rpc: PRIMARY_PUBLIC_RPC,
+          ...(indexerUrl ? { indexerUrl } : {}),
+          via,
+          source: "自定义矿工",
+          maxConcurrency: getMinerConcurrencyCap(m.model),
+        },
         model: m.model,
-        rpc: TESTNET.rpc,
-        via: "force",
-        source: "自定义矿工",
-        maxConcurrency: Math.min(m.maxConcurrency, MAX_MINER_CONCURRENCY),
-      },
-      model: m.model,
-    };
+      };
+    }
+    return null;
   }
 
   async function pickFromFlopMesh(spendFlop) {
@@ -2232,16 +2409,17 @@ async function runMaster() {
       if (m.offerOnly) {
         const hasOffer = await hasLiveFlopMeshOffer(m.miner, spendFlop);
         if (!hasOffer) {
-          minerBusyUntil.set(m.miner, Date.now() + 10 * 60 * 1000);
+          minerBusyUntil.set(m.miner, Date.now() + 60 * 1000);
           continue;
         }
+        offerAvailabilityCache.delete(`${FLOPMESH_INDEXER_URL}|${m.miner}`);
       }
       return {
         pick: {
           miner: m.miner,
           endpoint: m.endpoint,
           model: m.model,
-          rpc: TESTNET.rpc,
+          rpc: PRIMARY_PUBLIC_RPC,
           indexerUrl: FLOPMESH_INDEXER_URL,
           via: m.offerOnly ? "offer" : "force",
           source: "FLOPMesh",
@@ -2255,24 +2433,38 @@ async function runMaster() {
 
   async function pickMinerForSpend(spendFlop, allowOfficialStarter = true) {
     if (spendFlop >= 3.5) {
-      return (await pickFromFlopMesh(spendFlop))
-        || (await pickFromOfficial(spendFlop));
+      const [meshPick, officialPick] = await Promise.all([
+        pickFromFlopMesh(spendFlop),
+        pickFromOfficial(spendFlop),
+      ]);
+      const candidates = [meshPick, officialPick].filter(Boolean);
+      if (candidates.length === 0) return null;
+      candidates.sort((a, b) =>
+        (getModelParamScore(b.model) - getModelParamScore(a.model)) ||
+        (getMinerPenaltyScore(a.pick.miner) - getMinerPenaltyScore(b.pick.miner))
+      );
+      return candidates[0];
     }
     if (allowOfficialStarter) {
-      const official = await pickFromOfficial(0.9);
-      if (official) official.pick.overrideSpendFlop = 0.9;
-      if (official && Number(official.pick.in_progress || 0) <= 25) {
+      const targetOfficialFlop = Math.max(0.8, Math.min(0.9, spendFlop));
+      const official = await pickFromOfficial(targetOfficialFlop);
+      if (official) official.pick.overrideSpendFlop = targetOfficialFlop;
+      if (official && Number(official.pick.waiting || 0) <= 1 && Number(official.pick.in_progress || 0) <= 55) {
         return official;
       }
       return (await pickFromFlopMesh(spendFlop))
-        || official;
+        || official
+        || (await pickFromCustomMiners(spendFlop));
     }
     return (await pickFromFlopMesh(spendFlop))
-      || (spendFlop >= 0.8 ? await pickFromOfficial(spendFlop) : null);
+      || (spendFlop >= 0.8 ? await pickFromOfficial(spendFlop) : null)
+      || (await pickFromCustomMiners(spendFlop));
   }
 
   const minerPickGate = createSemaphore(1);
   const rpcBalanceGate = createSemaphore(12);
+  let lastHighGasDeferNoticeAt = 0;
+  let highGasDeferredCount = 0;
 
   async function runInferenceTask(walletIdx, preReservedLarge = false) {
     let tierTag = "";
@@ -2330,20 +2522,28 @@ async function runMaster() {
 
       const gasM = Number(networkGasMultiplier || 3.0);
       const estFee = estimateChannelFeeFlop(gasM);
-      const baseSmallReserve = gasM >= 5.0 ? 0.16 : gasM >= 2.5 ? 0.10 : 0.04;
-      const baseLargeReserve = gasM >= 5.0 ? 0.25 : gasM >= 2.5 ? 0.18 : 0.12;
-      const smallReserve = Math.min(0.35, Math.max(baseSmallReserve, Number((estFee * 1.25).toFixed(3))));
-      const largeReserve = Math.max(baseLargeReserve, Number((estFee * 1.6).toFixed(3)));
-      const canHitOfficialStarter = status.free < 3.6 && ((gasM <= 1.1 && status.free >= 0.94) || status.free >= Number((0.9 + smallReserve).toFixed(4)));
+      const baseSmallReserve = 0.04;
+      const baseLargeReserve = 0.12;
+      const smallReserve = Math.min(0.35, Math.max(baseSmallReserve, Number((estFee * 1.45 + 0.01).toFixed(3))));
+      const largeReserve = Math.max(baseLargeReserve, Number((estFee * 1.8 + 0.02).toFixed(3)));
+      const maxSmallSpend = status.free >= Number((0.98 + smallReserve).toFixed(4)) ? 0.98 : 0.9;
+      const rawSmallSpend = (gasM <= 1.1 && status.free >= 0.94 && status.free < Number((0.9 + smallReserve).toFixed(4)))
+        ? 0.9
+        : Math.max(0.5, Math.min(maxSmallSpend, Math.floor((status.free - smallReserve + 1e-9) * 100) / 100));
+      const canHitOfficialStarter = status.free < 3.6 && rawSmallSpend >= 0.8;
       const baseSpendFlop = status.free >= 3.6
         ? Math.min(9.8, Math.floor((status.free - largeReserve + 1e-9) * 10) / 10)
-        : (canHitOfficialStarter
-          ? 0.9
-          : Math.max(0.5, Math.min(0.9, Math.floor((status.free - smallReserve + 1e-9) * 100) / 100)));
+        : rawSmallSpend;
 
       if (baseSpendFlop < 3.5 && acquiredLargeSlot) {
         activeLargeInferCount = Math.max(0, activeLargeInferCount - 1);
         acquiredLargeSlot = false;
+      }
+
+      if (isHighFeePaused()) {
+        w.status = "funded";
+        inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 45_000 });
+        return;
       }
 
       const alloc = await minerPickGate(async () => {
@@ -2382,6 +2582,25 @@ async function runMaster() {
         return;
       }
       if (alloc.reason === "no_miner") {
+        const hasMatchingCustomFloor = status.free < 3.6 && loadCustomMiners().some((m) => m.minFlop <= baseSpendFlop && getModelParamScore(m.model) < 14);
+        if (hasMatchingCustomFloor) {
+          w.status = "funded";
+          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 45_000 + Math.floor(Math.random() * 15_000) });
+          return;
+        }
+        if (gasM > 3.5 && status.free < 3.6 && baseSpendFlop < 0.9) {
+          const silentWaitMs = 5 * 60 * 1000 + Math.floor(Math.random() * 15_000);
+          w.status = "funded";
+          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + silentWaitMs });
+          highGasDeferredCount++;
+          if (Date.now() - lastHighGasDeferNoticeAt >= 60_000) {
+            lastHighGasDeferNoticeAt = Date.now();
+            const cnt = highGasDeferredCount;
+            highGasDeferredCount = 0;
+            masterLog(`高Gas(${gasM.toFixed(1)}x)期共 ${cnt} 个 <0.9 FLOP 小号已静默让路 5m，优先释放槽位给大单`);
+          }
+          return;
+        }
         w.status = "funded";
         inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 30_000 });
         masterLog(`${tag} 暂无可用 ${baseSpendFlop} FLOP 矿工名额${!canHitOfficialStarter && status.free < 3.6 ? ` (当前Gas ${gasM.toFixed(1)}x，暂不强冲0.9官方单)` : ""}，30s 后复查`);
@@ -2402,7 +2621,7 @@ async function runMaster() {
       const { pick, model, proxyState } = alloc;
       const spendFlop = pick.overrideSpendFlop || baseSpendFlop;
 
-      const maxTokens = spendFlop >= 3.5 ? 384 : 128;
+      const maxTokens = spendFlop >= 3.5 ? 256 : 128;
       const prompt = pickRandomPrompt(spendFlop >= 3.5);
 
       const srcTag = pick.source ? `[${pick.source}]` : "";
@@ -2430,7 +2649,11 @@ async function runMaster() {
             ...(pick.maxDurationSeconds ? { maxDurationSeconds: pick.maxDurationSeconds } : {}),
           }, inferTimeoutMs);
         } else {
-          api = await connectInferRpc(pick.rpc, 45_000);
+          const pf = await preflightMinerEndpoint(pick.endpoint, 4_000);
+          if (!pf.ok) {
+            throw new Error(`矿工预检未通过(${pf.reason || pf.status})，未上链免锁币`);
+          }
+          api = await connectInferRpc(pick.rpc, 25_000);
           res = await runDirectSession({
             api,
             signer: w.pair,
@@ -2479,12 +2702,98 @@ async function runMaster() {
         scheduleRender();
       } catch (err) {
         const errText = formatErr(err);
-        if (/RPC连接超时|connectInferRpc|ECONNRESET|ETIMEDOUT/i.test(errText)) {
+        if (/FEE_MULTIPLIER_EXCEEDED|exceeds ceiling|fee multiplier .* exceeds/i.test(errText)) {
+          const nowTs = Date.now();
+          highFeeCircuitUntil = Math.max(highFeeCircuitUntil, nowTs + 60_000);
+          highFeePausedLogged = true;
+          w.status = "funded";
+          inferenceQueue.push({ walletIdx: w.idx, readyAt: nowTs + 60_000 });
+          if (nowTs - lastHighFeeLogAt >= 30_000) {
+            lastHighFeeLogAt = nowTs;
+            masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 命中链上费率上限(50x熔断，免拉黑矿工)，全局暂停推理 60s 等待回落: ${errText}`, true);
+          }
+          refreshNetworkGas().catch(() => {});
+          return;
+        }
+        if (/矿工预检未通过/.test(errText)) {
+          minerBusyUntil.set(pick.miner, Date.now() + 10 * 60 * 1000);
+          w.status = "funded";
+          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 3_000 });
+          masterLog(`${tag}${proxyTag}${srcTag}${tierTag} ${errText}，矿工短封10m，3s后秒换矿工重试`, true);
+          return;
+        }
+        if (/no live signed offer matches|durable direct sessions|offer open rejected before lock|channel did not appear on finalized chain|OfferNonceUsed|OfferExpired|OfferOpenFailed/i.test(errText)) {
+          if (/FundsUnavailable|Inability to pay/i.test(errText)) {
+            await sleep(5_000);
+            const latest = await getOnChainFreeFlop(w.address).catch(() => null);
+            if (latest) syncWalletMetrics(w, latest, true);
+            if (latest && latest.free < MIN_INFER_FLOP) {
+              const nextRunAt = Date.now() + (24 * 3600 + 300) * 1000;
+              w.status = "cooling";
+              w.readyAt = nextRunAt;
+              poolState[w.address] = { ...(poolState[w.address] || {}), nextRunAt, free: w.free, voucher: w.voucher };
+              savePoolState(poolState);
+              masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 余额不足手续费(${errText})，转入冷却`, true);
+              return;
+            }
+            w.status = "funded";
+            inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 15_000 });
+            masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 余额/手续费不足(${errText})，15s后重派`, true);
+            return;
+          }
+          minerBusyUntil.set(pick.miner, Date.now() + 90_000);
+          w.status = "funded";
+          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 5_000 });
+          masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 报价/参数未上链(${errText})，矿工避让90s，5s后换矿重派`, true);
+          return;
+        }
+        if (/RPC连接超时|建连\/RPC超时|RPC节点确认块滞后|connectInferRpc|ECONNRESET|ETIMEDOUT|Abnormal Closure|disconnected from wss|1006::|WebSocket is not connected/i.test(errText)) {
           const backoffMs = 10_000 + Math.floor(Math.random() * 15_000);
           w.status = "funded";
           inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + backoffMs });
           masterLog(`${tag}${proxyTag}${srcTag}${tierTag} RPC连接异常(${errText})，退避 ${Math.round(backoffMs / 1000)}s 后重试`, true);
           return;
+        }
+        if (/aborted due to timeout|TimeoutError/i.test(errText)
+          && !/→结算\d+s\]/.test(errText)
+          && (/阶段:[^[\]]*?(?:启动|预检矿工|建连RPC|准备会话|开通道(?:\/推理)?)\d+s\]/.test(errText) || /→推理(?:[0-9]|[12][0-9])s\]/.test(errText) || !/\[阶段:/.test(errText))) {
+          if (api) await api.disconnect().catch(() => {});
+          if (/阶段:[^[\]]*?(?:启动|预检矿工|建连RPC|准备会话)\d+s\]/.test(errText)) {
+            const backoffMs = 15_000 + Math.floor(Math.random() * 15_000);
+            w.status = "funded";
+            inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + backoffMs });
+            masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 准备/建连阶段请求超时中止(${errText})，免拉黑矿工，退避重试`, true);
+            return;
+          }
+          await sleep(6_000);
+          const checkAbort = await getOnChainFreeFlop(w.address).catch(() => null);
+          if (checkAbort) syncWalletMetrics(w, checkAbort, true);
+          if (checkAbort && (checkAbort.reserved >= 0.4 || (checkAbort.free > 0.001 && checkAbort.free < 0.4 && checkAbort.vouchers === 0))) {
+            w.status = "channel_locked";
+            w.readyAt = Date.now() + 12 * 60 * 1000;
+            masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 开通道阶段超时中止且已锁币(reserved=${checkAbort.reserved})，交由通道解救回收，免拉黑矿工`, true);
+            return;
+          }
+          const backoffMs = 15_000 + Math.floor(Math.random() * 15_000);
+          w.status = "funded";
+          inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + backoffMs });
+          masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 开通道阶段超时中止且未锁币(${errText})，免拉黑矿工，退避重试`, true);
+          return;
+        }
+        if (/offer open outcome unknown|open submission outcome unknown/i.test(errText)) {
+          if (api) await api.disconnect().catch(() => {});
+          await sleep(8_000);
+          const checkOpen = await getOnChainFreeFlop(w.address).catch(() => null);
+          if (checkOpen) {
+            syncWalletMetrics(w, checkOpen, true);
+            if (checkOpen.reserved < 0.4 && checkOpen.free >= Math.max(MIN_INFER_FLOP, status.free - 0.06)) {
+              minerBusyUntil.set(pick.miner, Date.now() + 90_000);
+              w.status = "funded";
+              inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 8_000 });
+              masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 开通道结果不明但复查未锁币(余额=${checkOpen.free})，免拉黑矿工，8s后换矿重派`, true);
+              return;
+            }
+          }
         }
         recentInferOutcomes.push({ ts: Date.now(), isTimeout: /超时|timeout/i.test(errText) });
         if (/cooperative settlement outcome unknown/i.test(errText)) {
@@ -2540,6 +2849,21 @@ async function runMaster() {
         } else if (latest.reserved >= 0.4 || (latest.free > 0.001 && latest.free < 0.4 && latest.vouchers === 0)) {
           w.status = "channel_locked";
           w.readyAt = Date.now() + 12 * 60 * 1000;
+          if (/cooperative settlement outcome unknown|结算\(onVerified后\)超时|代理推理总超时|offer open outcome unknown|open submission outcome unknown/i.test(errText)) {
+            pendingDelayedRechecks.set(w.address, {
+              walletIdx: w.idx,
+              address: w.address,
+              miner: pick.miner,
+              spendFlop,
+              prevVouchers: status.vouchers,
+              prevFree: status.free,
+              isLarge: spendFlop >= 3.5,
+              checkAt: Date.now() + 6 * 60 * 1000,
+              tag,
+              proxyTag,
+              doneTag,
+            });
+          }
         } else {
           const nextRunAt = Date.now() + (24 * 3600 + 300) * 1000;
           w.status = "cooling";
@@ -2715,6 +3039,7 @@ async function runMaster() {
   }
 
   let rescueRunning = false;
+  const rescueChannelCooldownUntil = new Map();
   async function rescueLockedChannels() {
     if (rescueRunning) return;
     rescueRunning = true;
@@ -2751,19 +3076,22 @@ async function runMaster() {
           const stLower = (typeof ch.state === "string" ? ch.state : Object.keys(ch.state || {})[0] || "").toLowerCase();
           if (/^(closed|settled|refunded|timedout)$/.test(stLower)) continue;
 
+          if ((rescueChannelCooldownUntil.get(channelIdHex) || 0) > Date.now()) continue;
           let method = null;
           if (/force|pending/.test(stLower)) {
             method = "expireForceOpen";
           } else if (stLower === "open") {
             const openedAt = Number(ch.openedAt || 0);
             const maxDuration = Number(ch.sla?.maxDuration ?? ch.sla?.max_duration ?? 1200);
-            if (currentBlock > openedAt + maxDuration) {
+            const processedTurns = Number(ch.turns ?? ch.turnCount ?? ch.processedTurns ?? 0);
+            if (processedTurns === 0 && currentBlock > openedAt + maxDuration + 10) {
               method = "timeout";
             }
           }
           if (!method || !api.tx.computeChannel?.[method]) continue;
 
           try {
+            rescueChannelCooldownUntil.set(channelIdHex, Date.now() + 60_000);
             await signAndSendExtrinsic(api, api.tx.computeChannel[method](channelIdHex), w.pair);
             refundedCount++;
             await sleep(3_000);
@@ -2786,7 +3114,7 @@ async function runMaster() {
             }
             scheduleRender();
           } catch (err) {
-            const errLine = `[号#${w.idx}] ${method} 暂未退回: ${err?.message || err}`;
+            const errLine = `[号#${w.idx}] ${method} 暂未退回(已冷却60s待核验): ${err?.message || err}`;
             pushLog(colorizeLine("[通道解救]", errLine));
           }
         }
@@ -2824,8 +3152,58 @@ async function runMaster() {
     }, delay);
   }
 
+  const pendingDelayedRechecks = new Map();
+  let delayedRecheckRunning = false;
+  async function processDelayedSettlementRechecks() {
+    if (delayedRecheckRunning || pendingDelayedRechecks.size === 0) return;
+    delayedRecheckRunning = true;
+    try {
+      const nowTs = Date.now();
+      for (const [addr, item] of Array.from(pendingDelayedRechecks.entries())) {
+        if (nowTs < item.checkAt) continue;
+        pendingDelayedRechecks.delete(addr);
+        try {
+          const recheck = await getOnChainFreeFlop(addr);
+          const w = walletMap.get(item.walletIdx);
+          if (!w) continue;
+          syncWalletMetrics(w, recheck, false);
+          if (recheck.reserved < 0.4 && (recheck.vouchers > item.prevVouchers || recheck.free < item.prevFree - 0.3)) {
+            const nextRunAt = Date.now() + (24 * 3600 + 300) * 1000;
+            w.status = "cooling";
+            w.readyAt = nextRunAt;
+            poolState[w.address] = {
+              ...(poolState[w.address] || {}),
+              nextRunAt,
+              lastDoneAt: new Date().toISOString(),
+              free: w.free,
+              voucher: w.voucher,
+            };
+            savePoolState(poolState);
+            inferenceSuccessEvents.push({ ts: Date.now(), isLarge: item.isLarge });
+            if (item.isLarge) {
+              totalLargeSuccess++;
+              sessionLargeSuccess++;
+            } else {
+              totalSmallSuccess++;
+              sessionSmallSuccess++;
+            }
+            appendEventLog(
+              INFERENCE_LOG_FILE,
+              `[号#${w.idx}]${item.proxyTag || "[直连]"}[延迟对账] 地址=${w.address} | 消耗=${item.spendFlop} FLOP | 矿工=${item.miner} | 余额=${recheck.free} FLOP | Voucher=${recheck.vouchers}`
+            );
+            masterLog(`${item.tag}${item.proxyTag}${item.doneTag} 延迟对账确认已结算完成! 余额: ${recheck.free} FLOP | Agent Voucher: ${recheck.vouchers}`, true);
+            scheduleRender();
+          }
+        } catch {}
+      }
+    } finally {
+      delayedRecheckRunning = false;
+    }
+  }
+
   function dispatchInferenceSlots() {
     const nowTs = Date.now();
+    if (isHighFeePaused(nowTs)) return;
     if (nowTs < nextDispatchAllowedAt) return;
     const { effectiveCap } = getInferConcurrencyState();
     if (activeInferCount >= effectiveCap || inferenceQueue.length === 0) return;
@@ -2866,11 +3244,13 @@ async function runMaster() {
   refreshRemoteCustomMiners().catch(() => {});
   setInterval(() => refreshRemoteCustomMiners().catch(() => {}), 5 * 60 * 1000);
   refreshNetworkGas().catch(() => {});
-  setInterval(() => refreshNetworkGas().catch(() => {}), 60_000);
+  setInterval(() => refreshNetworkGas().catch(() => {}), 30_000);
+  setInterval(() => processDelayedSettlementRechecks().catch(() => {}), 60_000);
   setTimeout(() => checkRemoteNewVersion().catch(() => {}), 15_000);
   setInterval(() => checkRemoteNewVersion().catch(() => {}), 15 * 60 * 1000);
-  setTimeout(() => rescueLockedChannels().catch(() => {}), 45_000);
-  setInterval(() => rescueLockedChannels().catch(() => {}), 10 * 60 * 1000);
+  Promise.allSettled([fetchOfficialMinersList(), fetchFlopMeshMiners()]).then(() => scheduleRender());
+  setTimeout(() => rescueLockedChannels().catch(() => {}), 10_000);
+  setInterval(() => rescueLockedChannels().catch(() => {}), 3 * 60 * 1000);
 
   const initConc = getInferConcurrencyState();
   pushLog(`${C.cyan}[${now()}] 启动方案B · 动态钱包池 ${SCRIPT_VERSION} | IP数: ${totalIps} | 钱包池: ${walletPool.length} (总${totalWallets}) | 推理并发: ${initConc.effectiveCap} (智能适配 ${Math.round(sysTotalMemGB)}G/${sysCpuThreads}核)${C.reset}`, "启动方案B");
@@ -3252,16 +3632,36 @@ async function runMaster() {
 
 // ==================== 短生命子进程：走指定代理完成单次防女巫推理 ====================
 async function runInferWorker() {
-  setGlobalDispatcher(new ProxyAgent(process.env.PROXY_URL));
+  const directDispatcher = getGlobalDispatcher();
+  const proxyAgent = new ProxyAgent(process.env.PROXY_URL);
+  class InferRoutingDispatcher extends Dispatcher {
+    dispatch(options, handler) {
+      let host = "";
+      try { host = new URL(String(options.origin || "")).hostname.toLowerCase(); } catch {}
+      if (host === "mailbox.testnet.flop.network" || host === "flopmesh.com") {
+        return directDispatcher.dispatch(options, handler);
+      }
+      return proxyAgent.dispatch(options, handler);
+    }
+    close() { return Promise.allSettled([proxyAgent.close(), directDispatcher.close()]); }
+    destroy(err) { return Promise.allSettled([proxyAgent.destroy(err), directDispatcher.destroy(err)]); }
+  }
+  setGlobalDispatcher(new InferRoutingDispatcher());
   const payload = JSON.parse(process.env.INFER_PAYLOAD || "{}");
   await cryptoWaitReady();
   const keyring = new Keyring({ type: "sr25519", ss58Format: FLOP_SS58_FORMAT });
   const pair = keyring.addFromUri(payload.mnemonic);
   let api = null;
   try {
+    if (process.send) process.send({ type: "stage", stage: "预检矿工" });
+    const pf = await preflightMinerEndpoint(payload.endpoint, 4_500);
+    if (!pf.ok) {
+      throw new Error(`矿工预检未通过(${pf.reason || pf.status})，未上链免锁币`);
+    }
     if (process.send) process.send({ type: "stage", stage: "建连RPC" });
-    api = await connectInferRpc(payload.rpc, 45_000);
-    if (process.send) process.send({ type: "stage", stage: "开通道" });
+    api = await connectInferRpc(payload.rpc, 25_000);
+    const viaMode = payload.via || "force";
+    if (process.send) process.send({ type: "stage", stage: "准备会话" });
     const res = await runDirectSession({
       api,
       signer: pair,
@@ -3271,9 +3671,9 @@ async function runInferWorker() {
       prompt: payload.prompt || pickRandomPrompt(Number(payload.spendFlop) >= 3.5),
       maxFlop: parseFlopToRaw(payload.spendFlop),
       maxTokens: Number(payload.maxTokens) || 128,
-      via: payload.via || "force",
-      beforeOpen: async () => { if (process.send) process.send({ type: "stage", stage: "开通道" }); },
-      onPrepared: async () => { if (process.send) process.send({ type: "stage", stage: "推理" }); },
+      via: viaMode,
+      beforeOpen: async () => { if (process.send) process.send({ type: "stage", stage: viaMode === "force" ? "开通道" : "开通道/推理" }); },
+      ...(viaMode === "force" ? { onPrepared: async () => { if (process.send) process.send({ type: "stage", stage: "推理" }); } } : {}),
       onVerified: async () => { if (process.send) process.send({ type: "stage", stage: "结算", verified: true }); },
       ...(payload.indexerUrl ? { indexerUrl: payload.indexerUrl } : {}),
       ...(payload.maxDurationSeconds ? { maxDurationSeconds: Number(payload.maxDurationSeconds) } : {}),
