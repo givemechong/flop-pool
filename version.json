@@ -1,10 +1,10 @@
 {
-  "version": "v4.27",
-  "changelog": "v4.6-v4.27合并更新：1)新增fee multiplier>=48x(SDK硬顶50x)全局熔断保护，超限自动暂停推理(领水不停)且命中FEE_MULTIPLIER_EXCEEDED严禁拉黑矿工，回落后自动恢复；2)新增outcome unknown/结算超时6分钟延迟只读对账窗口，准确回收延迟结算单；3)保留5台0.50f自定义offer节点+publicnode高速RPC+best块报价校验+双模式optimistic-open补丁+3m通道解救",
+  "version": "v4.28",
+  "changelog": "v4.6-v4.28合并更新：1)升级@flop-labs/sdk与cli适配测试网1.14.57低费率轻量证明；2)大单maxTokens放开至1024(支持LARGE_MAX_TOKENS=512/1024配置)拉高单笔G_n与Voucher产出；3)新增矿工近50笔结算率/近10笔无超时/近60m收款择优排序与拒单6h长冷却，到期严格仅走timeout绝不finalize；4)保留50x高费率熔断+5台0.50f自定义offer节点+publicnode高速RPC+异步领水",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "29a42e8a35a80af0fce14d67b03310a1bf4c0e329ed5b7520883297d51993229",
-      "bytes": 167422
+      "sha256": "f4b9d46830162812cf3fa6d27f418be4219b82755a8ea960e1489027d2fe5a75",
+      "bytes": 169006
     },
     "patch-sdk.mjs": {
       "sha256": "45e4431e127b963eaa83b338b36a18c4c2caf614d5f7f0edd43e6a53adec4125",

@@ -20,8 +20,8 @@ import {
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
 const PRIMARY_PUBLIC_RPC = "wss://flop-testnet-rpc.publicnode.com";
 const PUBLIC_RPC_ENDPOINTS = [PRIMARY_PUBLIC_RPC, TESTNET.rpc];
-const SCRIPT_VERSION = "v4.27";
-const SCRIPT_CHANGELOG = "v4.6-v4.27合并更新：1)新增fee multiplier>=48x(SDK硬顶50x)全局熔断保护，超限自动暂停推理(领水不停)且命中FEE_MULTIPLIER_EXCEEDED严禁拉黑矿工，回落后自动恢复；2)新增outcome unknown/结算超时6分钟延迟只读对账窗口，准确回收延迟结算单；3)保留5台0.50f自定义offer节点+publicnode高速RPC+best块报价校验+双模式optimistic-open补丁+3m通道解救";
+const SCRIPT_VERSION = "v4.28";
+const SCRIPT_CHANGELOG = "v4.6-v4.28合并更新：1)升级@flop-labs/sdk与cli适配测试网1.14.57低费率轻量证明；2)大单maxTokens放开至1024(支持LARGE_MAX_TOKENS=512/1024配置)拉高单笔G_n与Voucher产出；3)新增矿工近50笔结算率/近10笔无超时/近60m收款择优排序与拒单6h长冷却，到期严格仅走timeout绝不finalize；4)保留50x高费率熔断+5台0.50f自定义offer节点+publicnode高速RPC+异步领水";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -50,6 +50,7 @@ const MAX_LARGE_IN_FLIGHT = 18;
 const MAX_TOTAL_INFERENCES = 6;
 const MIN_INFER_FLOP = 0.60;
 const MAX_SAFE_FEE_MULTIPLIER = Number(process.env.MAX_FEE_MULTIPLIER) > 0 ? Number(process.env.MAX_FEE_MULTIPLIER) : 48;
+const LARGE_MAX_TOKENS = Math.max(256, Math.min(2048, Number(process.env.LARGE_MAX_TOKENS) || 1024));
 
 const pick = (arr) => arr[randomInt(0, arr.length)];
 const sampleN = (arr, n) => {
@@ -1968,19 +1969,42 @@ async function runMaster() {
 
   const minerBusyUntil = new Map(); // miner -> timestamp
   const minerFailStats = new Map(); // miner -> { fails: number, lastFailAt: number, severeFails: number }
+  const minerRecentStats = new Map(); // miner -> { history: Array<{ ts: number, ok: boolean, timeout: boolean }>, lastPaidAt: number }
   const isMinerBusy = (miner) => (minerBusyUntil.get(miner) || 0) > Date.now();
+  const pushMinerRecentEvent = (miner, ok, timeout = false) => {
+    const nowTs = Date.now();
+    const cur = minerRecentStats.get(miner) || { history: [], lastPaidAt: 0 };
+    cur.history.push({ ts: nowTs, ok, timeout });
+    if (cur.history.length > 50) cur.history.shift();
+    if (ok) cur.lastPaidAt = nowTs;
+    minerRecentStats.set(miner, cur);
+  };
+  const getMinerRecentHealthBonus = (miner) => {
+    const cur = minerRecentStats.get(miner);
+    if (!cur || cur.history.length === 0) return 0;
+    let delta = 0;
+    if (cur.history.length >= 5) {
+      const okCount = cur.history.filter((x) => x.ok).length;
+      if (okCount / cur.history.length < 0.9) delta += 40;
+    }
+    const last10 = cur.history.slice(-10);
+    if (last10.some((x) => x.timeout)) delta += 30;
+    if (cur.lastPaidAt > 0 && Date.now() - cur.lastPaidAt <= 60 * 60 * 1000) delta -= 15;
+    return delta;
+  };
   const getMinerPenaltyScore = (miner) => {
+    const recentBonus = getMinerRecentHealthBonus(miner);
     const st = minerFailStats.get(miner);
-    if (!st) return 0;
+    if (!st) return recentBonus;
     const elapsedMin = (Date.now() - st.lastFailAt) / 60_000;
     if (elapsedMin >= 120) {
       minerFailStats.delete(miner);
-      return 0;
+      return recentBonus;
     }
     const decay = Math.floor(elapsedMin / 30);
     const activeFails = Math.max(0, st.fails - decay);
     const activeSevere = Math.max(0, st.severeFails - decay);
-    return activeFails * 10 + activeSevere * 25;
+    return activeFails * 10 + activeSevere * 25 + recentBonus;
   };
   const recordMinerFailure = (miner, errText = "") => {
     const nowTs = Date.now();
@@ -1989,18 +2013,20 @@ async function runMaster() {
       minerBusyUntil.set(miner, nowTs + 15 * 60 * 1000);
       return { fails: prev.fails, severeFails: prev.severeFails, coolMin: 15, isCapacityConflict: true };
     }
+    pushMinerRecentEvent(miner, false, /timeout|timed out|超时/i.test(errText));
+    const isRefusal = /miner acknowledgement timed out|ack_timeout|expireForceOpen|refused|rejected|force_ack|no active calibration/i.test(errText);
     const busyUntil = minerBusyUntil.get(miner) || 0;
     const shouldReset = nowTs > busyUntil + 90 * 60 * 1000 && (nowTs - prev.lastFailAt) / 60_000 >= 90;
     const baseFails = shouldReset ? 0 : prev.fails;
     const baseSevere = shouldReset ? 0 : prev.severeFails;
-    const isSevere = /timeout|timed out|expireForceOpen|channel|unsettled|acknowledgement|402|403/i.test(errText);
+    const isSevere = isRefusal || /timeout|timed out|channel|unsettled|acknowledgement|402|403/i.test(errText);
     const fails = baseFails + 1;
     const severeFails = baseSevere + (isSevere ? 1 : 0);
     minerFailStats.set(miner, { fails, lastFailAt: nowTs, severeFails });
     let coolMin;
     if (fails >= 10) {
       coolMin = 24 * 60;
-    } else if (fails >= 5) {
+    } else if (isRefusal || fails >= 5) {
       coolMin = 6 * 60;
     } else {
       coolMin = Math.min(60, (isSevere ? 15 : 8) * Math.pow(2, Math.min(3, fails - 1)));
@@ -2009,6 +2035,7 @@ async function runMaster() {
     return { fails, severeFails, coolMin };
   };
   const recordMinerSuccess = (miner) => {
+    pushMinerRecentEvent(miner, true, false);
     minerBusyUntil.set(miner, Math.max(minerBusyUntil.get(miner) || 0, Date.now() + 30_000));
     const st = minerFailStats.get(miner);
     if (!st) return;
@@ -2621,7 +2648,7 @@ async function runMaster() {
       const { pick, model, proxyState } = alloc;
       const spendFlop = pick.overrideSpendFlop || baseSpendFlop;
 
-      const maxTokens = spendFlop >= 3.5 ? 256 : 128;
+      const maxTokens = spendFlop >= 3.5 ? LARGE_MAX_TOKENS : 128;
       const prompt = pickRandomPrompt(spendFlop >= 3.5);
 
       const srcTag = pick.source ? `[${pick.source}]` : "";
@@ -3670,7 +3697,7 @@ async function runInferWorker() {
       model: payload.model,
       prompt: payload.prompt || pickRandomPrompt(Number(payload.spendFlop) >= 3.5),
       maxFlop: parseFlopToRaw(payload.spendFlop),
-      maxTokens: Number(payload.maxTokens) || 128,
+      maxTokens: Number(payload.maxTokens) || (Number(payload.spendFlop) >= 3.5 ? LARGE_MAX_TOKENS : 128),
       via: viaMode,
       beforeOpen: async () => { if (process.send) process.send({ type: "stage", stage: viaMode === "force" ? "开通道" : "开通道/推理" }); },
       ...(viaMode === "force" ? { onPrepared: async () => { if (process.send) process.send({ type: "stage", stage: "推理" }); } } : {}),
