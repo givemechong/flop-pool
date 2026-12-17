@@ -20,8 +20,8 @@ import {
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
 const PRIMARY_PUBLIC_RPC = "wss://flop-testnet-rpc.publicnode.com";
 const PUBLIC_RPC_ENDPOINTS = [PRIMARY_PUBLIC_RPC, TESTNET.rpc];
-const SCRIPT_VERSION = "v4.29";
-const SCRIPT_CHANGELOG = "v4.6-v4.29合并更新：1)大单maxTokens默认回调至512t(支持LARGE_MAX_TOKENS配置)并将大单未过onVerified超时窗口放宽至360s，大幅降低14B/32B矿工提前砍单与误拉黑；2)保留32B>14B选矿优先+近50笔结算率择优+拒单6h冷却+50x高费率熔断+0.50f自定义offer节点+publicnode高速RPC+异步领水";
+const SCRIPT_VERSION = "v4.30";
+const SCRIPT_CHANGELOG = "v4.6-v4.30合并更新：1)大单选矿重罚连续超时与on-chain recovery failed慢节点(拉长冷却至2h+)并加权优先近期有成功结算的快节点；2)on-chain recovery failed专项复查释放，未锁币30s换矿重派、已锁币入6m延迟对账；3)低Gas(<10x)期均衡大小单并发防大单独占；4)保留512t/360s大单+50x高费率熔断+0.50f自定义offer节点+publicnode高速RPC+异步领水";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -1971,10 +1971,10 @@ async function runMaster() {
   const minerFailStats = new Map(); // miner -> { fails: number, lastFailAt: number, severeFails: number }
   const minerRecentStats = new Map(); // miner -> { history: Array<{ ts: number, ok: boolean, timeout: boolean }>, lastPaidAt: number }
   const isMinerBusy = (miner) => (minerBusyUntil.get(miner) || 0) > Date.now();
-  const pushMinerRecentEvent = (miner, ok, timeout = false) => {
+  const pushMinerRecentEvent = (miner, ok, timeout = false, recoveryFail = false) => {
     const nowTs = Date.now();
     const cur = minerRecentStats.get(miner) || { history: [], lastPaidAt: 0 };
-    cur.history.push({ ts: nowTs, ok, timeout });
+    cur.history.push({ ts: nowTs, ok, timeout, recoveryFail });
     if (cur.history.length > 50) cur.history.shift();
     if (ok) cur.lastPaidAt = nowTs;
     minerRecentStats.set(miner, cur);
@@ -1988,8 +1988,11 @@ async function runMaster() {
       if (okCount / cur.history.length < 0.9) delta += 40;
     }
     const last10 = cur.history.slice(-10);
-    if (last10.some((x) => x.timeout)) delta += 30;
-    if (cur.lastPaidAt > 0 && Date.now() - cur.lastPaidAt <= 60 * 60 * 1000) delta -= 15;
+    const last2 = cur.history.slice(-2);
+    if (last2.length >= 2 && last2.every((x) => x.timeout)) delta += 80;
+    else if (last10.some((x) => x.timeout)) delta += 30;
+    if (last10.some((x) => x.recoveryFail)) delta += 60;
+    if (cur.lastPaidAt > 0 && Date.now() - cur.lastPaidAt <= 60 * 60 * 1000) delta -= 25;
     return delta;
   };
   const getMinerPenaltyScore = (miner) => {
@@ -2013,13 +2016,18 @@ async function runMaster() {
       minerBusyUntil.set(miner, nowTs + 15 * 60 * 1000);
       return { fails: prev.fails, severeFails: prev.severeFails, coolMin: 15, isCapacityConflict: true };
     }
-    pushMinerRecentEvent(miner, false, /timeout|timed out|超时/i.test(errText));
+    const isTimeoutErr = /timeout|timed out|超时/i.test(errText);
+    const isRecoveryFail = /on-chain recovery failed/i.test(errText);
+    pushMinerRecentEvent(miner, false, isTimeoutErr, isRecoveryFail);
+    const recentHist = minerRecentStats.get(miner)?.history || [];
+    const last2 = recentHist.slice(-2);
+    const hasConsecutiveTimeouts = last2.length >= 2 && last2.every((x) => x.timeout);
     const isRefusal = /miner acknowledgement timed out|ack_timeout|expireForceOpen|refused|rejected|force_ack|no active calibration/i.test(errText);
     const busyUntil = minerBusyUntil.get(miner) || 0;
     const shouldReset = nowTs > busyUntil + 90 * 60 * 1000 && (nowTs - prev.lastFailAt) / 60_000 >= 90;
     const baseFails = shouldReset ? 0 : prev.fails;
     const baseSevere = shouldReset ? 0 : prev.severeFails;
-    const isSevere = isRefusal || /timeout|timed out|channel|unsettled|acknowledgement|402|403/i.test(errText);
+    const isSevere = isRefusal || isRecoveryFail || /timeout|timed out|channel|unsettled|acknowledgement|402|403/i.test(errText);
     const fails = baseFails + 1;
     const severeFails = baseSevere + (isSevere ? 1 : 0);
     minerFailStats.set(miner, { fails, lastFailAt: nowTs, severeFails });
@@ -2028,6 +2036,8 @@ async function runMaster() {
       coolMin = 24 * 60;
     } else if (isRefusal || fails >= 5) {
       coolMin = 6 * 60;
+    } else if (isRecoveryFail || hasConsecutiveTimeouts) {
+      coolMin = 120;
     } else {
       coolMin = Math.min(60, (isSevere ? 15 : 8) * Math.pow(2, Math.min(3, fails - 1)));
     }
@@ -2857,6 +2867,43 @@ async function runMaster() {
             return;
           }
         }
+        if (/on-chain recovery failed/i.test(errText)) {
+          const { coolMin } = recordMinerFailure(pick.miner, errText);
+          inferenceFailEvents.push(Date.now());
+          if (api) await api.disconnect().catch(() => {});
+          await sleep(8_000);
+          const recCheck = await getOnChainFreeFlop(w.address).catch(() => null);
+          if (recCheck) syncWalletMetrics(w, recCheck, true);
+          if (recCheck && (recCheck.reserved >= 0.4 || (recCheck.free > 0.001 && recCheck.free < 0.4 && recCheck.vouchers === 0))) {
+            w.status = "channel_locked";
+            w.readyAt = Date.now() + 12 * 60 * 1000;
+            pendingDelayedRechecks.set(w.address, {
+              walletIdx: w.idx,
+              address: w.address,
+              miner: pick.miner,
+              spendFlop,
+              prevVouchers: status.vouchers,
+              prevFree: status.free,
+              isLarge: spendFlop >= 3.5,
+              checkAt: Date.now() + 6 * 60 * 1000,
+              tag,
+              proxyTag,
+              doneTag,
+            });
+            masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 遇到 on-chain recovery failed 且已锁币，矿工冷却${coolMin}m，转入6m延迟对账`, true);
+          } else if (!recCheck || recCheck.free >= MIN_INFER_FLOP) {
+            w.status = "funded";
+            inferenceQueue.push({ walletIdx: w.idx, readyAt: Date.now() + 30_000 });
+            masterLog(`${tag}${proxyTag}${srcTag}${tierTag} 遇到 on-chain recovery failed (未锁币)，矿工冷却${coolMin}m，30s后换矿重派`, true);
+          } else {
+            const nextRunAt = Date.now() + (24 * 3600 + 300) * 1000;
+            w.status = "cooling";
+            w.readyAt = nextRunAt;
+            poolState[w.address] = { ...(poolState[w.address] || {}), nextRunAt, free: w.free, voucher: w.voucher };
+            savePoolState(poolState);
+          }
+          return;
+        }
         const { fails, coolMin, isCapacityConflict } = recordMinerFailure(pick.miner, errText);
         inferenceFailEvents.push(Date.now());
         const penaltyScore = getMinerPenaltyScore(pick.miner);
@@ -3238,16 +3285,25 @@ async function runMaster() {
     while (activeInferCount < effectiveCap && launched < 3 && inferenceQueue.length > 0) {
       let pickIdx = -1;
       const largeSlotsFull = activeLargeInferCount >= getEffectiveLargeCap();
+      const lowGasShareQuota = (networkGasMultiplier === null || networkGasMultiplier < 10)
+        && activeLargeInferCount >= Math.max(4, Math.floor(effectiveCap * 0.6));
+      let hasReadySmall = false;
+      if (lowGasShareQuota) {
+        hasReadySmall = inferenceQueue.some((it) => it.readyAt <= nowTs && Number(walletMap.get(it.walletIdx)?.free || 0) < 3.6);
+      }
       for (let i = 0; i < inferenceQueue.length; i++) {
         if (inferenceQueue[i].readyAt > nowTs) continue;
         const w = walletMap.get(inferenceQueue[i].walletIdx);
         const isLargeCandidate = Number(w?.free || 0) >= 3.6;
         if (isLargeCandidate) {
-          if (largeSlotsFull) continue;
+          if (largeSlotsFull || hasReadySmall) continue;
           pickIdx = i;
           break;
         }
-        if (pickIdx === -1) pickIdx = i;
+        if (pickIdx === -1) {
+          pickIdx = i;
+          if (hasReadySmall) break;
+        }
       }
       if (pickIdx === -1) break;
       const item = inferenceQueue.splice(pickIdx, 1)[0];

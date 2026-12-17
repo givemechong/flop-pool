@@ -1,10 +1,10 @@
 {
-  "version": "v4.29",
-  "changelog": "v4.6-v4.29合并更新：1)大单maxTokens默认回调至512t(支持LARGE_MAX_TOKENS配置)并将大单未过onVerified超时窗口放宽至360s，大幅降低14B/32B矿工提前砍单与误拉黑；2)保留32B>14B选矿优先+近50笔结算率择优+拒单6h冷却+50x高费率熔断+0.50f自定义offer节点+publicnode高速RPC+异步领水",
+  "version": "v4.30",
+  "changelog": "v4.6-v4.30合并更新：1)大单选矿重罚连续超时与on-chain recovery failed慢节点(拉长冷却至2h+)并加权优先近期有成功结算的快节点；2)on-chain recovery failed专项复查释放，未锁币30s换矿重派、已锁币入6m延迟对账；3)低Gas(<10x)期均衡大小单并发防大单独占；4)保留512t/360s大单+50x高费率熔断+0.50f自定义offer节点+publicnode高速RPC+异步领水",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "a14db957d7f52fc8311aaa3f4aa854156392e0d7774dfd5184e924ea9cb4f3d9",
-      "bytes": 168918
+      "sha256": "0a4de03574786abb81e64c071d0de1ca856f9bfe724994378c4f83fea772194d",
+      "bytes": 172007
     },
     "patch-sdk.mjs": {
       "sha256": "45e4431e127b963eaa83b338b36a18c4c2caf614d5f7f0edd43e6a53adec4125",
