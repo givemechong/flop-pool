@@ -20,8 +20,8 @@ import {
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
 const PRIMARY_PUBLIC_RPC = "wss://flop-testnet-rpc.publicnode.com";
 const PUBLIC_RPC_ENDPOINTS = [PRIMARY_PUBLIC_RPC, TESTNET.rpc];
-const SCRIPT_VERSION = "v4.28";
-const SCRIPT_CHANGELOG = "v4.6-v4.28合并更新：1)升级@flop-labs/sdk与cli适配测试网1.14.57低费率轻量证明；2)大单maxTokens放开至1024(支持LARGE_MAX_TOKENS=512/1024配置)拉高单笔G_n与Voucher产出；3)新增矿工近50笔结算率/近10笔无超时/近60m收款择优排序与拒单6h长冷却，到期严格仅走timeout绝不finalize；4)保留50x高费率熔断+5台0.50f自定义offer节点+publicnode高速RPC+异步领水";
+const SCRIPT_VERSION = "v4.29";
+const SCRIPT_CHANGELOG = "v4.6-v4.29合并更新：1)大单maxTokens默认回调至512t(支持LARGE_MAX_TOKENS配置)并将大单未过onVerified超时窗口放宽至360s，大幅降低14B/32B矿工提前砍单与误拉黑；2)保留32B>14B选矿优先+近50笔结算率择优+拒单6h冷却+50x高费率熔断+0.50f自定义offer节点+publicnode高速RPC+异步领水";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -50,7 +50,7 @@ const MAX_LARGE_IN_FLIGHT = 18;
 const MAX_TOTAL_INFERENCES = 6;
 const MIN_INFER_FLOP = 0.60;
 const MAX_SAFE_FEE_MULTIPLIER = Number(process.env.MAX_FEE_MULTIPLIER) > 0 ? Number(process.env.MAX_FEE_MULTIPLIER) : 48;
-const LARGE_MAX_TOKENS = Math.max(256, Math.min(2048, Number(process.env.LARGE_MAX_TOKENS) || 1024));
+const LARGE_MAX_TOKENS = Math.max(256, Math.min(2048, Number(process.env.LARGE_MAX_TOKENS) || 512));
 
 const pick = (arr) => arr[randomInt(0, arr.length)];
 const sampleN = (arr, n) => {
@@ -1898,7 +1898,7 @@ async function runMaster() {
               reject(new Error(`建连/RPC超时(120s) ${stageSummary()}`));
             }
           } else if (inferAnchorAt > 0) {
-            const preVerifyLimit = isLarge ? 240_000 : 180_000;
+            const preVerifyLimit = isLarge ? 360_000 : 180_000;
             if (nowTs - inferAnchorAt >= preVerifyLimit) {
               settled = true;
               clearTimeout(timer);

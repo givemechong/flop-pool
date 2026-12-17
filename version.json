@@ -1,10 +1,10 @@
 {
-  "version": "v4.28",
-  "changelog": "v4.6-v4.28合并更新：1)升级@flop-labs/sdk与cli适配测试网1.14.57低费率轻量证明；2)大单maxTokens放开至1024(支持LARGE_MAX_TOKENS=512/1024配置)拉高单笔G_n与Voucher产出；3)新增矿工近50笔结算率/近10笔无超时/近60m收款择优排序与拒单6h长冷却，到期严格仅走timeout绝不finalize；4)保留50x高费率熔断+5台0.50f自定义offer节点+publicnode高速RPC+异步领水",
+  "version": "v4.29",
+  "changelog": "v4.6-v4.29合并更新：1)大单maxTokens默认回调至512t(支持LARGE_MAX_TOKENS配置)并将大单未过onVerified超时窗口放宽至360s，大幅降低14B/32B矿工提前砍单与误拉黑；2)保留32B>14B选矿优先+近50笔结算率择优+拒单6h冷却+50x高费率熔断+0.50f自定义offer节点+publicnode高速RPC+异步领水",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "f4b9d46830162812cf3fa6d27f418be4219b82755a8ea960e1489027d2fe5a75",
-      "bytes": 169006
+      "sha256": "a14db957d7f52fc8311aaa3f4aa854156392e0d7774dfd5184e924ea9cb4f3d9",
+      "bytes": 168918
     },
     "patch-sdk.mjs": {
       "sha256": "45e4431e127b963eaa83b338b36a18c4c2caf614d5f7f0edd43e6a53adec4125",
