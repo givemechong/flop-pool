@@ -39,7 +39,7 @@ function applyPatchFile(filePath, marker, replacements, label) {
     updated = updated.replace(target, () => replace);
   }
   fs.writeFileSync(filePath, updated, "utf8");
-  console.log(`[SDK补丁] 已成功应用 ${label} v2 补丁。`);
+  console.log(`[SDK补丁] 已成功应用 ${label} v3 补丁。`);
 }
 
 applyPatchFile(
@@ -60,11 +60,11 @@ applyPatchFile(
 
 applyPatchFile(
   path.join(sdkDir, "direct-session.js"),
-  "optimisticOpenV2",
+  "optimisticOpenV3",
   [
     {
       target: `    let channelId;\n    let expectedEnclave;\n    let ackDeadline;`,
-      replace: `    let channelId;\n    let expectedEnclave;\n    let ackDeadline;\n    let optimisticOpen = false;\n    let optimisticOpenCause;\n    let optimisticOpenNeverAppeared = false;\n    const optimisticOpenV2 = true;`,
+      replace: `    let channelId;\n    let expectedEnclave;\n    let ackDeadline;\n    let optimisticOpen = false;\n    let optimisticOpenCause;\n    let optimisticOpenNeverAppeared = false;\n    const optimisticOpenV3 = true;`,
     },
     {
       target: `        let opened;
@@ -100,6 +100,10 @@ applyPatchFile(
             channelId = opened.channelId;
             expectedEnclave = signed.offer.enclaveKey;
         }`,
+    },
+    {
+      target: `            agentKey: key.publicKey, escrow: options.maxFlop, maxTurns: 1,`,
+      replace: `            agentKey: key.publicKey, escrow: options.maxFlop, maxTurns: Array.isArray(options.followUpPrompts) && options.followUpPrompts.length > 0 ? 1 + options.followUpPrompts.length : 1,`,
     },
     {
       target: `        let opened;
@@ -156,12 +160,14 @@ applyPatchFile(
     },
     {
       target: `        let opened;
+        let remainingBlocks;
         for (;;) {
             const { block, channel } = await rt.snapshot(channelId);
             if (!channel)
                 throw new Error("opened channel missing from finalized state");
             if (channel.state === "Open") {
                 opened = channel;
+                remainingBlocks = opened.openedAt + opened.maxDuration - block;
                 break;
             }
             if (channel.state !== "PendingAck")
@@ -173,6 +179,7 @@ applyPatchFile(
             await rt.pause();
         }`,
       replace: `        let opened;
+        let remainingBlocks;
         let missingPolls = 0;
         let pendingAckPolls = 0;
         for (;;) {
@@ -190,6 +197,7 @@ applyPatchFile(
             }
             if (channel.state === "Open") {
                 opened = channel;
+                remainingBlocks = opened.openedAt + opened.maxDuration - block;
                 break;
             }
             if (channel.state !== "PendingAck")
@@ -207,6 +215,76 @@ applyPatchFile(
             }
             await rt.pause();
         }`,
+    },
+    {
+      target: `        const receipt = await session.chatTurn(request, turn => {
+            // The pallet rejects any settlement whose tariff exceeds escrow; refuse the turn before acking it.
+            if (forceSettlePayable(rt.basePerTurn, 1, turn.gN, opened.pricePerGn) > options.maxFlop)
+                throw new Error("turn tariff exceeds escrow");
+            if (rendered)
+                renderDirectChat(turn, request);
+        }, async (turn) => {
+            if (!options.onVerified)
+                return;
+            try {
+                await options.onVerified(turn, session.forceSettlement());
+            }
+            catch (error) {
+                persistenceFailed = true;
+                throw error;
+            }
+        });`,
+      replace: `        const allReceipts = [];
+        const verifyTurn = (turnCount) => (turn) => {
+            if (forceSettlePayable(rt.basePerTurn, turnCount, session.aggregateGn() + turn.gN, opened.pricePerGn) > options.maxFlop)
+                throw new Error("turn tariff exceeds escrow");
+            if (rendered)
+                renderDirectChat(turn, request);
+        };
+        const persistTurn = async (turn) => {
+            if (!options.onVerified)
+                return;
+            try {
+                await options.onVerified(turn, session.forceSettlement());
+            }
+            catch (error) {
+                persistenceFailed = true;
+                throw error;
+            }
+        };
+        const receipt = await session.chatTurn(request, verifyTurn(1), persistTurn);
+        allReceipts.push(receipt);
+        let lastReceipt = receipt;
+        if (Array.isArray(options.followUpPrompts) && options.followUpPrompts.length > 0 && !options.chat) {
+            const historyMessages = [...(request.messages ?? [{ role: "user", content: options.prompt }])];
+            for (let tIdx = 0; tIdx < options.followUpPrompts.length; tIdx++) {
+                try {
+                    const prevReply = rendered
+                        ? renderDirectChat(lastReceipt, request).content
+                        : new TextDecoder().decode(decodeTextTurnOutput(lastReceipt.output));
+                    historyMessages.push({ role: "assistant", content: prevReply });
+                    historyMessages.push({ role: "user", content: String(options.followUpPrompts[tIdx]) });
+                    const nextReq = { ...request, messages: historyMessages };
+                    const nextReceipt = await session.chatTurn(nextReq, verifyTurn(allReceipts.length + 1), persistTurn);
+                    allReceipts.push(nextReceipt);
+                    lastReceipt = nextReceipt;
+                }
+                catch {
+                    break;
+                }
+            }
+        }`,
+    },
+    {
+      target: `        return {
+            reply: rendered ? renderDirectChat(receipt, request).content : new TextDecoder().decode(decodeTextTurnOutput(receipt.output)), receipts: [receipt],
+            miner: options.miner, channelId, settlement, settleTx: settlement.txHash,
+        };`,
+      replace: `        return {
+            reply: rendered ? renderDirectChat(lastReceipt, request).content : new TextDecoder().decode(decodeTextTurnOutput(lastReceipt.output)), receipts: allReceipts,
+            turnsCompleted: allReceipts.length,
+            miner: options.miner, channelId, settlement, settleTx: settlement.txHash,
+        };`,
     },
     {
       target: `        try {

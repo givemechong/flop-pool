@@ -20,8 +20,8 @@ import {
 const TESTNET = FLOP_NETWORK_PROFILES.testnet;
 const PRIMARY_PUBLIC_RPC = "wss://flop-testnet-rpc.publicnode.com";
 const PUBLIC_RPC_ENDPOINTS = [PRIMARY_PUBLIC_RPC, TESTNET.rpc];
-const SCRIPT_VERSION = "v4.30";
-const SCRIPT_CHANGELOG = "v4.6-v4.30合并更新：1)大单选矿重罚连续超时与on-chain recovery failed慢节点(拉长冷却至2h+)并加权优先近期有成功结算的快节点；2)on-chain recovery failed专项复查释放，未锁币30s换矿重派、已锁币入6m延迟对账；3)低Gas(<10x)期均衡大小单并发防大单独占；4)保留512t/360s大单+50x高费率熔断+0.50f自定义offer节点+publicnode高速RPC+异步领水";
+const SCRIPT_VERSION = "v4.31";
+const SCRIPT_CHANGELOG = "v4.6-v4.31合并更新：1)适配新Voucher公式(min(escrow,Gn*2e-8))，升级低托管(大单默认2.0f)+单通道多轮连续对话(大单5轮/小单3轮，上下文累加拉高Gn与出券效率)；2)SDK补丁升级v3支持0.17.2多轮与安全早停结算；3)新增社区32B-FP8节点；4)保留慢矿工重罚+50x熔断+0.50f自定义节点+publicnode高速RPC+异步领水";
 const PICKER_BASE = "https://live.138-201-203-184.sslip.io";
 const FLOPMESH_MINERS_URL = "https://flopmesh.com/api/miners";
 const FLOPMESH_INDEXER_URL = "https://flopmesh.com";
@@ -51,6 +51,9 @@ const MAX_TOTAL_INFERENCES = 6;
 const MIN_INFER_FLOP = 0.60;
 const MAX_SAFE_FEE_MULTIPLIER = Number(process.env.MAX_FEE_MULTIPLIER) > 0 ? Number(process.env.MAX_FEE_MULTIPLIER) : 48;
 const LARGE_MAX_TOKENS = Math.max(256, Math.min(2048, Number(process.env.LARGE_MAX_TOKENS) || 512));
+const LARGE_ESCROW_FLOP = Math.max(1.0, Math.min(9.8, Number(process.env.LARGE_ESCROW_FLOP) || 2.0));
+const LARGE_MULTI_TURNS = Math.max(1, Math.min(10, Number(process.env.MULTI_TURN_COUNT) || 5));
+const SMALL_MULTI_TURNS = Math.max(1, Math.min(6, Number(process.env.SMALL_TURN_COUNT) || 3));
 
 const pick = (arr) => arr[randomInt(0, arr.length)];
 const sampleN = (arr, n) => {
@@ -351,6 +354,30 @@ function generateSmallPrompt() {
 
 function pickRandomPrompt(isLarge) {
   return isLarge ? generateLargePrompt() : generateSmallPrompt();
+}
+
+const FOLLOW_UP_LARGE_QUESTIONS = [
+  () => `Based strictly on the exact metrics and failure modes you just analyzed, quantify the sensitivity if peak load increases by ${randomInt(35, 90)}% and specify exact circuit-breaker thresholds.`,
+  () => "Now provide the concrete production rollback checklist, canary abort conditions, and exact configuration diff needed to harden this system without downtime.",
+  () => `Construct a concise 3-phase execution roadmap (0-24h, Week 1, Month 1) with measurable SLO targets (p99 <= ${randomInt(45, 180)}ms) and verification queries.`,
+  () => "Identify the two most subtle second-order bottlenecks or race conditions in your proposed fix and show how to test them under chaos injection.",
+  () => "Summarize the cost-vs-reliability trade-offs in a compact comparison table for engineering leadership, citing the specific numbers from the context.",
+  () => `Design an automated alerting & self-healing runbook when error budget burn rate exceeds ${randomInt(5, 15)}x, detailing exact metric queries and escalation triggers.`,
+];
+
+const FOLLOW_UP_SMALL_QUESTIONS = [
+  () => "Give a concrete production edge case where this mechanism degrades and how to tune its key parameter.",
+  () => "Compare the latency and memory trade-offs of this approach against its main alternative in 3 bullet points.",
+  () => "Provide a minimal checklist to verify this behavior in staging before production rollout.",
+  () => "What single metric best signals saturation here, and what threshold should trigger backpressure?",
+];
+
+function generateFollowUpPrompts(count, isLarge) {
+  if (!Number.isFinite(count) || count <= 0) return [];
+  const pool = isLarge ? FOLLOW_UP_LARGE_QUESTIONS : FOLLOW_UP_SMALL_QUESTIONS;
+  const picked = sampleN(pool, count);
+  while (picked.length < count) picked.push(pick(pool));
+  return picked.slice(0, count).map((fn) => `${fn()} /no_think`);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -787,14 +814,18 @@ function ensureSdkPatched() {
         replace: `        if (signed.offer.expiry <= bestBlock + 2n)\n            continue;\n        // A failed chain read cannot establish an unused nonce.\n        const [used, usedBest] = await Promise.all([\n            at.query.computeChannel.usedOfferNonces(miner, signed.offer.nonce),\n            api.query.computeChannel.usedOfferNonces(miner, signed.offer.nonce),\n        ]);\n        if (used.isSome === false && usedBest.isSome === false)\n            offers.push(signed);`,
       },
     ]);
-    applyOne(path.join(sdkDir, "direct-session.js"), "optimisticOpenV2", [
+    applyOne(path.join(sdkDir, "direct-session.js"), "optimisticOpenV3", [
       {
         target: `    let channelId;\n    let expectedEnclave;\n    let ackDeadline;`,
-        replace: `    let channelId;\n    let expectedEnclave;\n    let ackDeadline;\n    let optimisticOpen = false;\n    let optimisticOpenCause;\n    let optimisticOpenNeverAppeared = false;\n    const optimisticOpenV2 = true;`,
+        replace: `    let channelId;\n    let expectedEnclave;\n    let ackDeadline;\n    let optimisticOpen = false;\n    let optimisticOpenCause;\n    let optimisticOpenNeverAppeared = false;\n    const optimisticOpenV3 = true;`,
       },
       {
         target: `        let opened;\n        try {\n            opened = await rt.chain.openChannelWithOffer(open);\n        }\n        catch (cause) {\n            if (cause instanceof FinalizedTransactionError)\n                throw cause;\n            throw new DirectSessionError("offer open outcome unknown; reconcile this channel at finality before retrying", expectedId, { cause });\n        }\n        channelId = opened.channelId;\n        expectedEnclave = signed.offer.enclaveKey;`,
         replace: `        let opened;\n        try {\n            opened = await rt.chain.openChannelWithOffer(open);\n        }\n        catch (cause) {\n            if (cause instanceof FinalizedTransactionError)\n                throw cause;\n            const rawMsg = \`\${cause instanceof Error ? cause.message : String(cause)} \${cause?.cause instanceof Error ? cause.cause.message : String(cause?.cause || "")}\`;\n            const definiteRejection = cause?.status === "Invalid"\n                || /Tx failed:|1010:|Invalid Transaction|FundsUnavailable|Inability to pay|OfferNonceUsed|MinerCapacityFullyReserved|OfferExpired|OfferOpenFailed|BadProof|AncientBirthBlock|finalized_failed|Rejected/i.test(rawMsg);\n            if (definiteRejection) {\n                throw new DirectSessionError(\`offer open rejected before lock: \${rawMsg.trim()}\`, expectedId, { cause });\n            }\n            optimisticOpen = true;\n            optimisticOpenCause = cause;\n            channelId = expectedId;\n            expectedEnclave = signed.offer.enclaveKey;\n        }\n        if (!optimisticOpen) {\n            channelId = opened.channelId;\n            expectedEnclave = signed.offer.enclaveKey;\n        }`,
+      },
+      {
+        target: `            agentKey: key.publicKey, escrow: options.maxFlop, maxTurns: 1,`,
+        replace: `            agentKey: key.publicKey, escrow: options.maxFlop, maxTurns: Array.isArray(options.followUpPrompts) && options.followUpPrompts.length > 0 ? 1 + options.followUpPrompts.length : 1,`,
       },
       {
         target: `        let opened;\n        try {\n            opened = await rt.chain.forceOpen(open);\n        }\n        catch (cause) {\n            throw new DirectSessionError("open submission outcome unknown; retain the original intent and reconcile before retrying", preparedId, { cause });\n        }\n        if (options.onPrepared && !u8aEq(opened.channelId, preparedId)) {\n            throw new DirectSessionError("opened channel differs from the persisted intent", preparedId);\n        }\n        channelId = opened.channelId;\n        ackDeadline = opened.ackDeadline;`,
@@ -805,8 +836,16 @@ function ensureSdkPatched() {
         replace: `            if (channel.state === "PendingAck" && ackDeadline !== undefined && block > ackDeadline) {\n                await recover("expire_force_open", "FORCE_OPEN_EXPIRED", () => rt.chain.expireForceOpen(channelId));\n                return;\n            }\n            if (channel.state === "PendingAck" && ackDeadline === undefined) {\n                if (block > channel.openedAt + 20n) {\n                    await recover("expire_force_open", "FORCE_OPEN_EXPIRED", () => rt.chain.expireForceOpen(channelId));\n                    return;\n                }\n            }`,
       },
       {
-        target: `        let opened;\n        for (;;) {\n            const { block, channel } = await rt.snapshot(channelId);\n            if (!channel)\n                throw new Error("opened channel missing from finalized state");\n            if (channel.state === "Open") {\n                opened = channel;\n                break;\n            }\n            if (channel.state !== "PendingAck")\n                throw new Error(\`unexpected channel state \${channel.state}\`);\n            if (ackDeadline !== undefined && block > ackDeadline) {\n                ackTimedOut = true;\n                throw new Error("miner acknowledgement timed out");\n            }\n            await rt.pause();\n        }`,
-        replace: `        let opened;\n        let missingPolls = 0;\n        let pendingAckPolls = 0;\n        for (;;) {\n            const { block, channel } = await rt.snapshot(channelId);\n            if (!channel) {\n                if (optimisticOpen && missingPolls < 45) {\n                    missingPolls += 1;\n                    await rt.pause();\n                    continue;\n                }\n                if (optimisticOpen) {\n                    optimisticOpenNeverAppeared = true;\n                }\n                throw new Error("opened channel missing from finalized state");\n            }\n            if (channel.state === "Open") {\n                opened = channel;\n                break;\n            }\n            if (channel.state !== "PendingAck")\n                throw new Error(\`unexpected channel state \${channel.state}\`);\n            if (ackDeadline !== undefined && block > ackDeadline) {\n                ackTimedOut = true;\n                throw new Error("miner acknowledgement timed out");\n            }\n            if (ackDeadline === undefined) {\n                pendingAckPolls += 1;\n                if (pendingAckPolls >= 90) {\n                    ackTimedOut = true;\n                    throw new Error("miner acknowledgement timed out");\n                }\n            }\n            await rt.pause();\n        }`,
+        target: `        let opened;\n        let remainingBlocks;\n        for (;;) {\n            const { block, channel } = await rt.snapshot(channelId);\n            if (!channel)\n                throw new Error("opened channel missing from finalized state");\n            if (channel.state === "Open") {\n                opened = channel;\n                remainingBlocks = opened.openedAt + opened.maxDuration - block;\n                break;\n            }\n            if (channel.state !== "PendingAck")\n                throw new Error(\`unexpected channel state \${channel.state}\`);\n            if (ackDeadline !== undefined && block > ackDeadline) {\n                ackTimedOut = true;\n                throw new Error("miner acknowledgement timed out");\n            }\n            await rt.pause();\n        }`,
+        replace: `        let opened;\n        let remainingBlocks;\n        let missingPolls = 0;\n        let pendingAckPolls = 0;\n        for (;;) {\n            const { block, channel } = await rt.snapshot(channelId);\n            if (!channel) {\n                if (optimisticOpen && missingPolls < 45) {\n                    missingPolls += 1;\n                    await rt.pause();\n                    continue;\n                }\n                if (optimisticOpen) {\n                    optimisticOpenNeverAppeared = true;\n                }\n                throw new Error("opened channel missing from finalized state");\n            }\n            if (channel.state === "Open") {\n                opened = channel;\n                remainingBlocks = opened.openedAt + opened.maxDuration - block;\n                break;\n            }\n            if (channel.state !== "PendingAck")\n                throw new Error(\`unexpected channel state \${channel.state}\`);\n            if (ackDeadline !== undefined && block > ackDeadline) {\n                ackTimedOut = true;\n                throw new Error("miner acknowledgement timed out");\n            }\n            if (ackDeadline === undefined) {\n                pendingAckPolls += 1;\n                if (pendingAckPolls >= 90) {\n                    ackTimedOut = true;\n                    throw new Error("miner acknowledgement timed out");\n                }\n            }\n            await rt.pause();\n        }`,
+      },
+      {
+        target: `        const receipt = await session.chatTurn(request, turn => {\n            // The pallet rejects any settlement whose tariff exceeds escrow; refuse the turn before acking it.\n            if (forceSettlePayable(rt.basePerTurn, 1, turn.gN, opened.pricePerGn) > options.maxFlop)\n                throw new Error("turn tariff exceeds escrow");\n            if (rendered)\n                renderDirectChat(turn, request);\n        }, async (turn) => {\n            if (!options.onVerified)\n                return;\n            try {\n                await options.onVerified(turn, session.forceSettlement());\n            }\n            catch (error) {\n                persistenceFailed = true;\n                throw error;\n            }\n        });`,
+        replace: `        const allReceipts = [];\n        const verifyTurn = (turnCount) => (turn) => {\n            if (forceSettlePayable(rt.basePerTurn, turnCount, session.aggregateGn() + turn.gN, opened.pricePerGn) > options.maxFlop)\n                throw new Error("turn tariff exceeds escrow");\n            if (rendered)\n                renderDirectChat(turn, request);\n        };\n        const persistTurn = async (turn) => {\n            if (!options.onVerified)\n                return;\n            try {\n                await options.onVerified(turn, session.forceSettlement());\n            }\n            catch (error) {\n                persistenceFailed = true;\n                throw error;\n            }\n        };\n        const receipt = await session.chatTurn(request, verifyTurn(1), persistTurn);\n        allReceipts.push(receipt);\n        let lastReceipt = receipt;\n        if (Array.isArray(options.followUpPrompts) && options.followUpPrompts.length > 0 && !options.chat) {\n            const historyMessages = [...(request.messages ?? [{ role: "user", content: options.prompt }])];\n            for (let tIdx = 0; tIdx < options.followUpPrompts.length; tIdx++) {\n                try {\n                    const prevReply = rendered\n                        ? renderDirectChat(lastReceipt, request).content\n                        : new TextDecoder().decode(decodeTextTurnOutput(lastReceipt.output));\n                    historyMessages.push({ role: "assistant", content: prevReply });\n                    historyMessages.push({ role: "user", content: String(options.followUpPrompts[tIdx]) });\n                    const nextReq = { ...request, messages: historyMessages };\n                    const nextReceipt = await session.chatTurn(nextReq, verifyTurn(allReceipts.length + 1), persistTurn);\n                    allReceipts.push(nextReceipt);\n                    lastReceipt = nextReceipt;\n                }\n                catch {\n                    break;\n                }\n            }\n        }`,
+      },
+      {
+        target: `        return {\n            reply: rendered ? renderDirectChat(receipt, request).content : new TextDecoder().decode(decodeTextTurnOutput(receipt.output)), receipts: [receipt],\n            miner: options.miner, channelId, settlement, settleTx: settlement.txHash,\n        };`,
+        replace: `        return {\n            reply: rendered ? renderDirectChat(lastReceipt, request).content : new TextDecoder().decode(decodeTextTurnOutput(lastReceipt.output)), receipts: allReceipts,\n            turnsCompleted: allReceipts.length,\n            miner: options.miner, channelId, settlement, settleTx: settlement.txHash,\n        };`,
       },
       {
         target: `        try {\n            if (session && session.turnsVerified() > 0) {`,
@@ -1898,7 +1937,7 @@ async function runMaster() {
               reject(new Error(`建连/RPC超时(120s) ${stageSummary()}`));
             }
           } else if (inferAnchorAt > 0) {
-            const preVerifyLimit = isLarge ? 360_000 : 180_000;
+            const preVerifyLimit = isLarge ? 480_000 : 240_000;
             if (nowTs - inferAnchorAt >= preVerifyLimit) {
               settled = true;
               clearTimeout(timer);
@@ -2569,7 +2608,7 @@ async function runMaster() {
         : Math.max(0.5, Math.min(maxSmallSpend, Math.floor((status.free - smallReserve + 1e-9) * 100) / 100));
       const canHitOfficialStarter = status.free < 3.6 && rawSmallSpend >= 0.8;
       const baseSpendFlop = status.free >= 3.6
-        ? Math.min(9.8, Math.floor((status.free - largeReserve + 1e-9) * 10) / 10)
+        ? Math.min(LARGE_ESCROW_FLOP, Math.floor((status.free - largeReserve + 1e-9) * 10) / 10)
         : rawSmallSpend;
 
       if (baseSpendFlop < 3.5 && acquiredLargeSlot) {
@@ -2661,12 +2700,15 @@ async function runMaster() {
       const maxTokens = spendFlop >= 3.5 ? LARGE_MAX_TOKENS : 128;
       const prompt = pickRandomPrompt(spendFlop >= 3.5);
 
-      const srcTag = pick.source ? `[${pick.source}]` : "";
       const isLargeOrder = spendFlop >= 3.5;
+      const turnCount = isLargeOrder ? LARGE_MULTI_TURNS : SMALL_MULTI_TURNS;
+      const followUpPrompts = generateFollowUpPrompts(turnCount - 1, isLargeOrder);
+
+      const srcTag = pick.source ? `[${pick.source}]` : "";
       tierTag = isLargeOrder ? "[大单]" : "";
       const selectTag = isLargeOrder ? " ☆" : "";
       const doneTag = isLargeOrder ? " ★" : "";
-      masterLog(`${tag}${proxyTag}${srcTag}${selectTag} 选中矿工 ${pick.miner} (${model}, ${spendFlop} FLOP, ${maxTokens}t)，发起推理并结算...`, true);
+      masterLog(`${tag}${proxyTag}${srcTag}${selectTag} 选中矿工 ${pick.miner} (${model}, ${spendFlop} FLOP, ${maxTokens}t, ${turnCount}轮)，发起推理并结算...`, true);
       let api = null;
       try {
         const inferTimeoutMs = spendFlop >= 3.5 ? 900_000 : 720_000;
@@ -2680,6 +2722,7 @@ async function runMaster() {
             spendFlop,
             maxTokens,
             prompt,
+            followUpPrompts,
             rpc: pick.rpc || "",
             via: pick.via || "force",
             ...(pick.indexerUrl ? { indexerUrl: pick.indexerUrl } : {}),
@@ -2698,6 +2741,7 @@ async function runMaster() {
             endpoint: pick.endpoint,
             model: pick.model || model,
             prompt,
+            followUpPrompts,
             maxFlop: parseFlopToRaw(spendFlop),
             maxTokens,
             via: pick.via || "force",
@@ -3752,6 +3796,7 @@ async function runInferWorker() {
       endpoint: payload.endpoint,
       model: payload.model,
       prompt: payload.prompt || pickRandomPrompt(Number(payload.spendFlop) >= 3.5),
+      ...(Array.isArray(payload.followUpPrompts) && payload.followUpPrompts.length > 0 ? { followUpPrompts: payload.followUpPrompts } : {}),
       maxFlop: parseFlopToRaw(payload.spendFlop),
       maxTokens: Number(payload.maxTokens) || (Number(payload.spendFlop) >= 3.5 ? LARGE_MAX_TOKENS : 128),
       via: viaMode,

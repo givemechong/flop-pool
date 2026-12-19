@@ -8,6 +8,9 @@
 5DoCg7avzQPnC787YuwQmxdHu7oVj2uS5SMNZ6TBH8RZKQKS,https://m5.35-210-128-109.sslip.io,qwen/qwen3-4b,0.5,3
 5EccKsYLpcRsdj6aA6ggygMQDFgBmr8LeW3XjibaZHWA6RDH,https://colab.35-210-128-109.sslip.io,qwen/qwen3-4b,0.5,3
 
+# 2026-12-18 社区 @Briar8888 A6000 32B-FP8 节点：
+5GZb89uEtBqGbQamcfPN6sw1jwCYaeZvH6fgmFuQKk65axZN,https://direct.flop.keleqaq.xyz,qwen/qwen3-32b-fp8,0.8,1
+
 # 历史社区 force 节点（已归档停用）：
 # 5EyJ7VAwYooAr1H3CjSKWtdiK7MtxS3jpuzZv5ztG5KcP1xR,https://miner2.legendbtc.trade,qwen/qwen3-4b,0.5,3
 # 5ECtQYMAFgM8epWunWR326p32GJiDHEbiBdYFWE4vCftYYwS,https://miner.pikachumania.site,qwen/qwen3-8b,0.8,3

@@ -1,18 +1,18 @@
 {
-  "version": "v4.30",
-  "changelog": "v4.6-v4.30合并更新：1)大单选矿重罚连续超时与on-chain recovery failed慢节点(拉长冷却至2h+)并加权优先近期有成功结算的快节点；2)on-chain recovery failed专项复查释放，未锁币30s换矿重派、已锁币入6m延迟对账；3)低Gas(<10x)期均衡大小单并发防大单独占；4)保留512t/360s大单+50x高费率熔断+0.50f自定义offer节点+publicnode高速RPC+异步领水",
+  "version": "v4.31",
+  "changelog": "v4.6-v4.31合并更新：1)适配新Voucher公式(min(escrow,Gn*2e-8))，升级低托管(大单默认2.0f)+单通道多轮连续对话(大单5轮/小单3轮，上下文累加拉高Gn与出券效率)；2)SDK补丁升级v3支持0.17.2多轮与安全早停结算；3)新增社区32B-FP8节点；4)保留慢矿工重罚+50x熔断+0.50f自定义节点+publicnode高速RPC+异步领水",
   "files": {
     "flop-pool.mjs": {
-      "sha256": "0a4de03574786abb81e64c071d0de1ca856f9bfe724994378c4f83fea772194d",
-      "bytes": 172007
+      "sha256": "32f8d0afa2400740e1ec418301edf006b510d146080bdcd8af6bdbcc5d12f23b",
+      "bytes": 178612
     },
     "patch-sdk.mjs": {
-      "sha256": "45e4431e127b963eaa83b338b36a18c4c2caf614d5f7f0edd43e6a53adec4125",
-      "bytes": 9935
+      "sha256": "865c720aa41e1194e89e82c8cd55838b4d3ee0fdb107fe3a85a510e39b18b00e",
+      "bytes": 13905
     },
     "custom_miners.txt": {
-      "sha256": "532c854f2cfaf686af65dccf204f0a4eb0446ad1a7fcd8919d7cc1b7e3c893e9",
-      "bytes": 1330
+      "sha256": "b93a65c2a5abce4a144cb7eccf5c58e251017b712d7404515d7eaed0cb9bf4db",
+      "bytes": 1492
     }
   }
 }
